@@ -13,6 +13,111 @@ from pathlib import Path
 ACTIONS = ("status", "start", "stop")
 
 
+DRM = Path("/sys/class/drm")
+MEMINFO = Path("/proc/meminfo")
+
+
+def bounded_text(path: Path, maximum=65536):
+    """Read small kernel attributes without loading a driver or following pipes."""
+    descriptor = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+    with os.fdopen(descriptor, "rb") as stream:
+        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+            raise ValueError("non-regular host resource attribute")
+        raw = stream.read(maximum + 1)
+        if len(raw) > maximum:
+            raise ValueError("oversized host resource attribute")
+        return raw.decode("ascii").strip()
+
+
+def resource_number(path: Path, maximum):
+    try:
+        value = bounded_text(path, 64)
+        if not re.fullmatch(r"[0-9]{1,20}", value):
+            return None
+        number = int(value)
+        return number if number <= maximum else None
+    except (OSError, ValueError, UnicodeError):
+        return None
+
+
+def host_resources():
+    """Command-scoped sysfs/proc sample, independent of backend lifetime."""
+    gpu = None
+    try:
+        devices = sorted(DRM.glob("card[0-9]*/device"))[:16]
+    except OSError:
+        devices = []
+    for device in devices:
+        # Select the AMD GPU, just as the shared Pi temperature reader does.
+        # A different vendor's resources must not be attributed to this backend.
+        try:
+            if bounded_text(device / "vendor", 32) != "0x1002":
+                continue
+        except (OSError, ValueError, UnicodeError):
+            continue
+        gpu = {
+            "edge_millicelsius": None,
+            "junction_millicelsius": None,
+            "fan_percent": None,
+            "utilization_percent": resource_number(device / "gpu_busy_percent", 100),
+            "vram_used_bytes": resource_number(
+                device / "mem_info_vram_used", 2**53 - 1
+            ),
+            "vram_total_bytes": resource_number(
+                device / "mem_info_vram_total", 2**53 - 1
+            ),
+        }
+        used, total = gpu["vram_used_bytes"], gpu["vram_total_bytes"]
+        if total == 0 or (used is not None and total is not None and used > total):
+            gpu["vram_used_bytes"] = gpu["vram_total_bytes"] = None
+        try:
+            hwmons = sorted((device / "hwmon").glob("hwmon*"))[:16]
+        except OSError:
+            hwmons = []
+        for hwmon in hwmons:
+            try:
+                labels = sorted(hwmon.glob("temp*_label"))[:16]
+            except OSError:
+                labels = []
+            for label in labels:
+                try:
+                    kind = bounded_text(label, 32)
+                except (OSError, ValueError, UnicodeError):
+                    continue
+                if kind in ("edge", "junction"):
+                    gpu[f"{kind}_millicelsius"] = resource_number(
+                        label.with_name(label.name.removesuffix("_label") + "_input"),
+                        250000,
+                    )
+            pwm = resource_number(hwmon / "pwm1", 1000000)
+            pwm_max = resource_number(hwmon / "pwm1_max", 1000000)
+            if pwm is not None and pwm_max and pwm <= pwm_max:
+                gpu["fan_percent"] = (pwm * 100 + pwm_max // 2) // pwm_max
+        break
+    ram = None
+    try:
+        values = {}
+        for line in bounded_text(MEMINFO).splitlines():
+            match = re.fullmatch(r"(MemTotal|MemAvailable):\s+([0-9]{1,16}) kB", line)
+            if match:
+                values[match[1]] = int(match[2]) * 1024
+        total, available = values.get("MemTotal"), values.get("MemAvailable")
+        if total and available is not None and 0 <= available <= total <= 2**53 - 1:
+            ram = {
+                "total_bytes": total,
+                "available_bytes": available,
+                "used_bytes": total - available,
+            }
+    except (OSError, ValueError, UnicodeError):
+        pass
+    return {
+        "observed_at": time.time(),
+        "source": "host_sysfs_proc",
+        "gpu": gpu,
+        "ram": ram,
+    }
+
+
 def private_directory(path: Path):
     path.mkdir(mode=0o700, parents=True, exist_ok=True)
     info = path.lstat()
@@ -84,11 +189,17 @@ class ManagedOperation:
             os.close(descriptor)
 
     def record(self, **changes):
+        previous = bounded_json(self.record_path) or {}
+        now = time.time()
         value = {
-            **(bounded_json(self.record_path) or {}),
+            **previous,
             **changes,
-            "updated_at": time.time(),
+            "updated_at": now,
         }
+        if changes.get("id") and changes["id"] != previous.get("id"):
+            value.update(started_at=now, finished_at=None)
+        if changes.get("status") in ("complete", "failed"):
+            value["finished_at"] = now
         descriptor, name = tempfile.mkstemp(dir=self.directory, prefix=".operation-")
         try:
             with os.fdopen(descriptor, "w") as stream:
