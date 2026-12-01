@@ -103,7 +103,7 @@ def read_sample(path, now_ms=None):
         from qwen_r9700_lab.radiance_cache_audit import ID
 
         if (
-            cache.get("schema") != "urn:qwen-r9700:cache-residency:v2"
+            cache.get("schema") not in ("urn:qwen-r9700:cache-residency:v2", "urn:qwen-r9700:cache-residency:v3")
             or not ID.fullmatch(str(cache.get("abi", "")))
             or type(cache.get("live")) is not bool or type(cache.get("complete")) is not bool
             or not isinstance(cache.get("chats"), list) or len(cache["chats"]) > 272
@@ -387,7 +387,7 @@ def build_rows(report, sample, *, selector=None, abi=None, now_ms=None, metadata
         current, recent = phase_rows(sample, now_ms)
         cache = sample.get("cache") or {}
         if (
-            cache.get("schema") != "urn:qwen-r9700:cache-residency:v2"
+            cache.get("schema") not in ("urn:qwen-r9700:cache-residency:v2", "urn:qwen-r9700:cache-residency:v3")
             or not count(cache.get("observed_at_ms"))
             or not -1_000 <= now_ms - cache["observed_at_ms"] <= STALE_MS
             or (abi and cache.get("abi") != abi)
