@@ -1,0 +1,345 @@
+"""Bounded background work, device admission and ownership of on-demand units."""
+
+import asyncio
+import json
+import logging
+import time
+from contextlib import AsyncExitStack, asynccontextmanager
+from pathlib import Path
+
+
+class Deferred(Exception):
+    def __init__(self, message, status=503):
+        super().__init__(message)
+        self.status = status
+
+
+def gpu_stats(cfg):
+    try:
+        base = Path(cfg["gpu"]["sysfs"])
+        used, total = (
+            int((base / ("mem_info_vram_" + k)).read_text()) for k in ("used", "total")
+        )
+        return {
+            "used_mib": used // 2**20,
+            "total_mib": total // 2**20,
+            "free_mib": (total - used) // 2**20,
+            "headroom_mib": cfg["gpu"]["headroom_mib"],
+        }
+    except (KeyError, OSError, ValueError):
+        return {}
+
+
+class Scheduler:
+    def __init__(self, manager):
+        self.manager = manager
+        self.policy = manager.cfg.get("scheduler", {})
+        self.lanes = {
+            n: asyncio.Lock() for n, w in manager.workers.items() if "idle_seconds" in w
+        }
+        self.gpu = asyncio.Lock()
+        self.buffered = 0
+        self.leases = {}
+        self.start_times = {}
+        self.path = None
+        self.last = {}
+        self.reason = {}
+        self.waiting = {}
+        self.releasing = set()
+        self.tasks = set()
+        self.retry_at = {}
+
+    def restore(self, path):
+        # XDG_RUNTIME_DIR survives a manager restart but not a reboot.
+        self.path = path
+        if path.exists():
+            data = json.loads(path.read_text())
+            for name, lease in data.items():
+                if name in self.lanes and lease.get("id"):
+                    self.leases[name] = lease
+                    self.reason[name] = lease.get("reason")
+                    self.retry_at[name] = (
+                        time.monotonic() + self.policy["promotion_retry_seconds"]
+                    )
+                    self.last[name] = time.monotonic()
+
+    def save(self):
+        if self.path:
+            tmp = self.path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(self.leases))
+            tmp.replace(self.path)
+
+    def changed(self, name, report, automatic):
+        if name not in self.lanes:
+            return
+        self.retry_at[name] = time.monotonic() + self.policy["promotion_retry_seconds"]
+        if report.get("started"):
+            self.start_times[name] = time.monotonic()
+        if automatic and report.get("started") and report.get("InvocationID"):
+            self.leases[name] = {
+                "id": report["InvocationID"],
+                "device": report["device"],
+                "reason": report.get("fallback_reason"),
+            }
+            self.last[name] = time.monotonic()
+        else:
+            self.leases.pop(name, None)
+        self.reason[name] = report.get("fallback_reason")
+        self.save()
+
+    def status(self, name):
+        stats = self.manager.metrics[name]
+        result = {
+            "queued": stats["queued"],
+            "requests": stats["requests"],
+            "last_request": stats["last_request"],
+            "automatic": name in self.leases,
+            "reason": self.waiting.get(name) or self.reason.get(name),
+        }
+        if name in self.leases and not stats["queued"] and not stats["active"]:
+            result["idle_remaining_seconds"] = max(
+                0,
+                round(
+                    self.manager.workers[name]["idle_seconds"]
+                    - (time.monotonic() - self.last[name])
+                ),
+            )
+        return result
+
+    async def background(self, operation):
+        # A client disconnect must not cancel systemctl halfway through a start.
+        task = asyncio.create_task(operation)
+        self.tasks.add(task)
+        task.add_done_callback(self.tasks.discard)
+        return await asyncio.shield(task)
+
+    async def release(self, name):
+        m = self.manager
+        lease = self.leases.get(name)
+        if (
+            not lease
+            or name in m.transition
+            or name in m.draining
+            or m.metrics[name]["active"]
+            or m.metrics[name]["queued"]
+        ):
+            return
+        info = await m.inspect(name)
+        if self.leases.get(name) is not lease:
+            return
+        if info["worker_state"] in ("offline", "failed") or (
+            info.get("invocation") and info["invocation"] != lease["id"]
+        ):
+            self.changed(name, {}, False)
+            return
+        if info["worker_state"] not in ("ready", "unloaded"):
+            return
+        if m.metrics[name]["queued"] or m.metrics[name]["active"] or name in m.draining:
+            return
+        self.releasing.add(name)
+        try:
+            result = await m.manage(
+                {"target": name, "action": "stop", "expected_invocation": lease["id"]},
+                automatic=True,
+            )
+        finally:
+            self.releasing.discard(name)
+        if result["code"]:
+            self.reason[name] = result.get("error") or "Unload deferred"
+
+    async def reclaim(self, target):
+        """Free idle automatic GPU workers for an explicit change of GPU owner."""
+        if self.leases and await self.manager.unit_state(
+            self.manager.workers[target]["unit"]
+        ) in ("inactive", "failed"):
+            for n, lease in list(self.leases.items()):
+                if n != target and lease["device"] == "gpu":
+                    await self.release(n)
+
+    async def promote(self, name):
+        m = self.manager
+        lease = self.leases.get(name)
+        if (
+            not lease
+            or m.workers[name].get("cpu_only")
+            or lease["device"] != "cpu"
+            or self.chat_busy()
+            or self.gpu.locked()
+        ):
+            return
+        if (
+            name in m.transition
+            or name in m.draining
+            or m.metrics[name]["queued"]
+            or m.metrics[name]["active"]
+        ):
+            return
+        self.retry_at[name] = time.monotonic() + self.policy["promotion_retry_seconds"]
+        info = await m.inspect(name)
+        if (
+            info["worker_state"] != "ready"
+            or info.get("invocation") != lease["id"]
+            or info["device"] != "cpu"
+        ):
+            return
+        if (
+            self.leases.get(name) is not lease
+            or name in m.transition
+            or name in m.draining
+            or self.chat_busy()
+            or m.metrics[name]["active"]
+            or m.metrics[name]["queued"]
+        ):
+            return
+        last = self.last[name]
+        result = await m.manage(
+            {"target": name, "action": "promote", "expected_invocation": lease["id"]},
+            automatic=True,
+        )
+        if self.leases.get(name) is not lease and name in self.leases:
+            self.last[name] = last
+        if result["code"]:
+            self.reason[name] = (result.get("report") or {}).get(
+                "reason", "GPU promotion deferred"
+            )
+
+    async def expire(self):
+        for n in list(self.leases):
+            if (
+                time.monotonic() - self.last[n]
+                >= self.manager.workers[n]["idle_seconds"]
+            ):
+                await self.release(n)
+            elif (
+                time.monotonic() >= self.retry_at.get(n, float("inf"))
+                and self.manager.workers[n]["idle_seconds"]
+                - (time.monotonic() - self.last[n])
+                > 30
+            ):
+                await self.promote(n)
+
+    async def reaper(self, stop):
+        while not stop.is_set():
+            try:
+                await asyncio.wait_for(stop.wait(), 2)
+            except TimeoutError:
+                try:
+                    await self.expire()
+                except Exception:
+                    logging.getLogger(__name__).exception(
+                        "Checking idle workers failed"
+                    )
+
+    def chat_busy(self):
+        m = self.manager
+        return any(
+            m.metrics[n]["active"] or n in m.transition
+            for n, w in m.workers.items()
+            if w["kind"] == "chat"
+        )
+
+    async def ready(self, name):
+        m = self.manager
+        worker = m.workers[name]
+        started = False
+        while True:
+            if name in m.draining or (name in m.blocked and name not in self.releasing):
+                raise Deferred(f"{name} is draining")
+            if name in m.transition:
+                await asyncio.sleep(0.15)
+                continue
+            info = await m.inspect(name)
+            state = info["worker_state"]
+            if state == "ready" or (
+                state == "unloaded" and worker["kind"] == "transcription"
+            ):
+                return info["device"]
+            if state in ("offline", "failed"):
+                if started:
+                    raise Deferred(
+                        f"{name} failed to start. Check aimgr status {name}"
+                    )
+                if worker["kind"] == "transcription":
+                    # Do not repeatedly take the chat transition lock while Pi owns the card.
+                    owner = await m.exclusive_owner(name)
+                    if owner:
+                        if owner in self.leases:
+                            await self.background(self.release(owner))
+                        self.waiting[name] = f"Waiting for {owner} to release the GPU"
+                        await asyncio.sleep(1)
+                        continue
+                result = await self.background(
+                    m.manage(
+                        {"target": name, "action": "start", "if_free": True},
+                        automatic=True,
+                    )
+                )
+                if result["code"] == 75:
+                    self.waiting[name] = (result.get("report") or {}).get(
+                        "reason", "GPU busy"
+                    )
+                    await asyncio.sleep(0.5)
+                    continue
+                if result["code"]:
+                    raise Deferred(result.get("error") or f"{name} start failed")
+                started = True
+            await asyncio.sleep(0.25)
+
+    @asynccontextmanager
+    async def admit(self, name, request):
+        m = self.manager
+        stats = m.metrics[name]
+        limit = 16 * 2**20 if m.workers[name]["kind"] == "vision" else 64 * 2**20
+        size = request.content_length
+        if size is not None and size > limit:
+            raise Deferred("Input too large", 413)
+        reserve = size if size is not None else limit
+        if (
+            stats["queued"] >= self.policy["max_pending"]
+            or self.buffered + reserve > self.policy["buffer_mib"] * 2**20
+        ):
+            stats["rejected"] += 1
+            raise Deferred("Background queue full", 429)
+        self.buffered += reserve
+        stats["queued"] += 1
+        pending = True
+        start = time.monotonic()
+        try:
+            async with AsyncExitStack() as stack:
+                try:
+                    async with asyncio.timeout(self.policy["queue_seconds"]):
+                        body = bytearray()
+                        async for chunk in request.content.iter_chunked(65536):
+                            if len(body) + len(chunk) > limit:
+                                raise Deferred("Input too large", 413)
+                            body.extend(chunk)
+                        if not body:
+                            raise Deferred("Empty input", 400)
+                        await stack.enter_async_context(self.lanes[name])
+                        stack.callback(self.waiting.pop, name, None)
+                        device = await self.ready(name)
+                        if device == "gpu":
+                            self.waiting[name] = "Waiting for GPU slot"
+                            await stack.enter_async_context(self.gpu)
+                            while self.chat_busy():
+                                self.waiting[name] = "Waiting for chat to finish"
+                                if name in m.draining:
+                                    raise Deferred(f"{name} is draining")
+                                await asyncio.sleep(0.1)
+                except TimeoutError as exc:
+                    stats["timeouts"] += 1
+                    raise Deferred(
+                        f"{name} queue timed out. {self.waiting.get(name) or 'Worker busy or loading'}"
+                    ) from exc
+                if name in m.draining or name in m.blocked or name in m.transition:
+                    raise Deferred(f"{name} is changing state")
+                self.waiting.pop(name, None)
+                stats["queued"] -= 1
+                pending = False
+                stats["last_wait_ms"] = round((time.monotonic() - start) * 1000)
+                yield body
+        finally:
+            self.buffered -= reserve
+            if pending:
+                stats["queued"] -= 1
+            self.last[name] = time.monotonic()
