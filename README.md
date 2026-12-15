@@ -1,0 +1,67 @@
+# aimgr
+
+The manager on the AI host routes model requests, allocates GPU capacity and coordinates model changes. Pi, image processing clients and transcription tools share the loopback gateway on port 18000. The `aimgr` command sends administrative requests to a separate user-owned socket at `$XDG_RUNTIME_DIR/aimgr/control.sock`.
+
+## Source layout
+
+```text
+~/Dev/
+├── aimgr/
+│   ├── configs/       models.json and profiles.json
+│   ├── gateway/       HTTP gateway and control client
+│   ├── workers/       adapters, chat handover and service lifecycle
+│   ├── scheduler/     queue, GPU admission and memory limits
+│   ├── telemetry/     hardware, cache, inference, request counters, events and retention
+│   ├── deployment/    systemd user services and tunnel
+│   ├── tests/         CPU-only integration and policy checks
+│   ├── registry.py    compile the model registry and export client pins
+│   └── deploy.py      package, check and install an allowlisted release
+└── inference/         engine sources, worker implementations and measurements
+```
+
+The deployer packages the grouped source files as regular files in a standalone release. Set `INFERENCE_ROOT` if the engine repository is elsewhere. Deployment requires an engine checkout with the current chat release manifest, worker sources and vision lockfile.
+
+## Request and deployment flow
+
+1. `gateway/control.py` sends an operator request to the private socket. `gateway/gateway.py` also accepts client requests through the local tunnel.
+2. `scheduler/scheduler.py` queues work. `scheduler/resources.py` checks the requested device against the registry and live capacity.
+3. `workers/adapters.py` interprets worker status, `workers/lifecycle.py` controls the units and `workers/chat_backend.py` handles chat transitions. `telemetry/maintenance.py` records events and protects retained releases.
+4. For a changed release, update the profiles and pinned inputs under `configs/`. Run `python3 registry.py --sync-client` after changing chat pins. This refreshes the client configuration in the engine checkout. Run tests before deploying.
+5. `deploy.py` consumes the registry, worker files, locked dependencies and unit templates. It produces a hashed archive, verifies its contents on the host, prepares the environments and checks unit definitions. Activation requires a quiet gateway. It restarts only the manager and keeps the previous release.
+
+```sh
+cd ~/Dev/aimgr
+UV_CACHE_DIR=/data/.cache/uv uv run --frozen python -m pytest -q
+python3 deploy.py --prepare
+ssh ai aimgr overview
+python3 deploy.py --keep-releases
+ssh ai aimgr current
+ssh ai aimgr health qwen4
+ssh ai aimgr telemetry
+```
+
+Use a normal `python3 deploy.py` deployment to run retention after activation. Installed manager releases live under `~/.local/share/aimgr/releases/` on the AI system drive. The shared worker and its locked environment have separate IDs in `vision-release.json`. Their release trees are under `/mnt/ai-nvme/containers/shared/{services/vision,runtime/vision-rocm}/`. Units pin absolute paths to release directories. Models stay under the corresponding workload on the AI drive. The old vision paths resolve into `containers/shared/rollback/` for retained installations.
+
+For a manager rollback, use the saved previous release directory on the AI host and run its own `python3 deploy.py install --keep-releases` when the gateway is idle. Verify hardware and engine paths before crossing a storage migration. The engine checkout documents the Qwen release layout and data ABI in `docs/RELEASE_LAYOUT.md`.
+
+## Verification
+
+Run `uv run --frozen python -m pytest -q --standalone` to exercise the real gateway, GPU policy, scheduler and telemetry using simulated engine lifecycle data. With the matching sibling engine checkout, omit `--standalone` to also validate the client pins, deployment archive and tamper detection. The inference workflow checks out an exact manager commit. It tests the shared model identity and sensor API against the selected engine. Earlier engine versions without the vision runtime use standalone tests.
+
+The desktop SSH unit lives in `deployment/aimgr-tunnel.service`. Link it with `systemctl --user link "$PWD/deployment/aimgr-tunnel.service"`, reload user units and enable it with `systemctl --user enable --now aimgr-tunnel.service` on the desktop. It forwards the loopback endpoint and exposes a user-only SSH control socket. The AI host runs `aimgr.service`, reads `~/.config/aimgr/registry.json` and stores runtime history under `~/.local/state/aimgr/`.
+
+
+## Telemetry
+
+Run `aimgr telemetry` on the AI host for all workers or `aimgr telemetry qwen4` for one. Clients on the trusted host or desktop tunnel can use the same manager on loopback port 18000.
+
+| Request | Result |
+| --- | --- |
+| `GET /v1/telemetry` | Current hardware, history status, gateway counters per worker, pending transitions, available Qwen4 performance counters and Qwen3.8 cache coverage count |
+| `GET /v1/telemetry/stream` | Newline-delimited JSON with schema `urn:aimgr:telemetry:v1`. Apply each present hardware or cache field, retain omitted fields and expire fields set to null. |
+
+The stream shares one GPU reader across subscribers. It samples temperatures, fan and VRAM at 4 Hz while subscribed and 1 Hz when idle. Full diagnostic readings are recorded once per second in two rotating 32 MiB files under `~/.local/state/aimgr/gpu-hardware/`. Only the manager should own the history lock. The writer holds an exclusive lock to prevent multiple samplers from appending to the same history.
+
+The cache probe runs on demand for subscribers. The stream can include chat identifiers for cache attribution. Keep it on the trusted side of any guest relay. The summary excludes per-chat data. Neither endpoint records prompts, answers or media. Worker request counters cover forwarded POSTs and reset with the manager. First byte measures the first HTTP body chunk. Pi calculates token and tool timing locally. Native session-specific reads still use the gateway's worker routes.
+
+The manager owns the hardware sampler and its tests. The inference repository owns the engine-specific cache probe. Deployment copies both into the hashed release. Stable protocol identifiers in historical GPU records and client profiles are preserved for compatibility.

@@ -1,0 +1,13 @@
+[Unit]
+Description=aimgr Whisper large-v3 ROCm worker
+ConditionPathIsMountPoint=@DRIVE@
+
+[Service]
+Type=exec
+Restart=no
+UMask=0077
+WorkingDirectory=@DRIVE@/transcription/services/transcription-server-rocm
+ExecStartPre=/usr/bin/python3 %h/.local/share/aimgr/current/lifecycle.py guard @AUDIO@
+ExecStart=@DRIVE@/transcription/services/transcription-server-rocm/run
+TimeoutStopSec=150
+SendSIGKILL=no
