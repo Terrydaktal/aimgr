@@ -1,0 +1,16 @@
+[project]
+name = "aimgr"
+version = "0.1.0"
+requires-python = ">=3.12"
+dependencies = [
+    "aiohttp>=3.12,<4",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+]
+
+[tool.pytest.ini_options]
+pythonpath = [".", "gateway", "workers", "scheduler", "telemetry"]
+testpaths = ["tests"]

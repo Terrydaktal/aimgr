@@ -1,0 +1,26 @@
+{
+  "schema": "coherence.pi.backend-lifecycle.v1",
+  "backends": {
+    "qwen38": {
+      "adapter": "radiance-legacy",
+      "label": "Qwen3.8",
+      "provider": "qwen-r9700"
+    },
+    "qwen4": {
+      "adapter": "systemd-fleet",
+      "label": "Qwen4",
+      "provider": "qwen4-r9700",
+      "model": "qwen4-35b-a3b-uncensored",
+      "contextWindow": 1048576,
+      "release": "structured-previews-a6932808c2e9d8e4",
+      "modelFile": "models-qwen4-radiance.json",
+      "unit": "qwen4-radiance.service",
+      "container": "qwen4-radiance",
+      "image": "826c012a86a9ed49ab31f29d63da7af36f2e8eefe655929972a2b5b06926fe78",
+      "port": 8084,
+      "localPort": 18084,
+      "preserveThinking": true,
+      "progressLabel": "Qwen"
+    }
+  }
+}

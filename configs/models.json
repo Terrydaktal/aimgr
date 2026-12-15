@@ -1,0 +1,88 @@
+{
+  "drive": "/mnt/ai-nvme",
+  "shared": "containers/shared",
+  "legacy_unit": "qwen38-radiance.service",
+  "pins": {
+    "MODEL_ID": "qwen3.8-27b-uncensored-mxfp4-public-snapshot-candidate",
+    "SNAPSHOT_ABI": "cf1db0a9d7ea0ef6d4360b232cbbfbd4fdbba2c6435d6110776dc3351c7369d2",
+    "SNAPSHOT_DATA_ABI": "c950b8bd7955820b387d91f7d66d10749ce53dec3af78c5dc4c4b8fe751fda1d",
+    "SNAPSHOT_PATCH_SHA256": "d3f67e813275bf8331e2d586e74c6e466307d39f0953396431c8c00c501259dd",
+    "REMOTE_LAUNCHER_SHA256": "544f6a57632767b3fccd2d077f7fd773487531bacffc5050a31c7e584d44c1e0",
+    "IMAGE_ID": "4adbeb66552ed76b329734ee5e830d79ed22961662b886e5029c9920d1bdb7cf",
+    "REMOTE_PORT": "8080",
+    "REMOTE_ROOT": "/mnt/ai-nvme/llm/qwen/services/qwen3.8/releases/layout-cf1db0a9d7ea0ef6",
+    "REMOTE_CACHE": "/mnt/ai-nvme/llm/qwen/state/qwen3.8",
+    "CONTAINER": "qwen38-27b-uncensored-mxfp4-public-snapshot-candidate"
+  },
+  "gpu": {
+    "share_with": "qwen4",
+    "headroom_mib": 3072
+  },
+  "scheduler": {
+    "queue_seconds": 120,
+    "max_pending": 8,
+    "buffer_mib": 128,
+    "promotion_retry_seconds": 30
+  },
+  "retention": {
+    "keep": 2,
+    "grace_days": 7,
+    "log_mib": 4,
+    "log_backups": 3
+  },
+  "workers": {
+    "whisper": {
+      "kind": "transcription",
+      "adapter": "whisper",
+      "gpu_policy": "exclusive",
+      "idle_seconds": 60,
+      "device": "gpu",
+      "model": "large-v3",
+      "port": 5001,
+      "unit": "transcription-server-rocm.service"
+    },
+    "clip": {
+      "kind": "vision",
+      "idle_seconds": 120,
+      "model": "ViT-L-16-SigLIP2-384",
+      "port": 18101,
+      "budget_mib": 2048,
+      "weights": "ViT-L-16-SigLIP2-384/openclip"
+    },
+    "ocr": {
+      "kind": "vision",
+      "idle_seconds": 120,
+      "model": "easyocr-english",
+      "port": 18102,
+      "budget_mib": 2560,
+      "weights": "easyocr"
+    },
+    "face": {
+      "kind": "vision",
+      "idle_seconds": 120,
+      "model": "buffalo_l",
+      "port": 18103,
+      "budget_mib": 1024,
+      "weights": "insightface/buffalo_l"
+    },
+    "paddle": {
+      "kind": "vision",
+      "idle_seconds": 120,
+      "model": "PP-OCRv5_mobile_det",
+      "port": 18104,
+      "cpu_only": true,
+      "budget_mib": 0,
+      "storage": "ocr",
+      "weights": "paddleocr/PP-OCRv5_mobile_det"
+    },
+    "minilm": {
+      "kind": "vision",
+      "idle_seconds": 120,
+      "model": "sentence-transformers/all-MiniLM-L6-v2",
+      "port": 18105,
+      "budget_mib": 1536,
+      "storage": "text",
+      "weights": "all-MiniLM-L6-v2"
+    }
+  }
+}
