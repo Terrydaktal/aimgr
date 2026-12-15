@@ -1,0 +1,244 @@
+"""Lifecycle tests with simulated service identities and real HTTP clients."""
+
+import asyncio
+
+import aiohttp
+import gateway
+import pytest
+import registry
+from aiohttp import web
+from aiohttp.test_utils import TestServer
+from scheduler import Deferred
+
+
+@pytest.fixture
+def manager(monkeypatch):
+    m = gateway.Manager(registry.generate())
+    m.calls = []
+    m.running = {}
+
+    async def execute(req):
+        n = req["target"]
+        m.calls.append(req)
+        if req["action"] == "start":
+            new = n not in m.running
+            m.running.setdefault(n, n + "-id")
+            return {
+                "code": 0,
+                "report": {
+                    "started": new,
+                    "InvocationID": m.running[n],
+                    "device": "gpu",
+                },
+            }
+        if req["action"] == "stop":
+            assert req.get("expected_invocation") == m.running[n]
+            del m.running[n]
+            return {"code": 0, "report": {}}
+        raise AssertionError(req)
+
+    async def inspect(n):
+        return {
+            "worker_state": "ready" if n in m.running else "offline",
+            "invocation": m.running.get(n),
+            "device": "gpu",
+        }
+
+    async def state(unit):
+        return "inactive"
+
+    monkeypatch.setattr(gateway, "execute", execute)
+    monkeypatch.setattr(m, "inspect", inspect)
+    monkeypatch.setattr(m, "unit_state", state)
+    return m
+
+
+def test_queue_and_cold_start(manager):
+    async def scenario():
+        m = manager
+        started, done = asyncio.Event(), asyncio.Event()
+        received = []
+
+        async def handler(req):
+            received.append(await req.read())
+            started.set()
+            await done.wait()
+            return web.Response(body=received[-1])
+
+        app = web.Application()
+        path = "/v1/vision/clip"
+        app.router.add_post(path, handler)
+        async with (
+            TestServer(app) as worker,
+            TestServer(m.app()) as proxy,
+            aiohttp.ClientSession() as client,
+        ):
+            m.workers["clip"]["port"] = worker.port
+            url = proxy.make_url(path)
+
+            async def send(data):
+                async with client.post(url, data=data) as r:
+                    return r.status, await r.read()
+
+            assert (await send(b""))[0] == 400
+            a = asyncio.create_task(send(b"a"))
+            await started.wait()
+            m.scheduler.policy["max_pending"] = 1
+            b = asyncio.create_task(send(b"b"))
+            while not m.metrics["clip"]["queued"]:
+                await asyncio.sleep(0.005)
+            assert (await send(b"c"))[0] == 429
+            assert m.metrics["clip"]["active"] == 1
+            assert (await m.manage({"action": "stop", "target": "clip"}))["code"] == 75
+            assert received == [b"a"]
+            done.set()
+            assert await a == (200, b"a")
+            assert await b == (200, b"b")
+            assert len(m.calls) == 1
+            assert not m.scheduler.buffered
+            assert m.scheduler.leases["clip"]["id"] == "clip-id"
+            m.scheduler.last["clip"] -= 121
+            await m.scheduler.expire()
+            assert not m.running and not m.scheduler.leases
+
+    asyncio.run(asyncio.wait_for(scenario(), 5))
+
+
+def test_pins_and_restart(manager, tmp_path):
+    async def scenario():
+        m = manager
+        s = m.scheduler
+        path = tmp_path / "leases.json"
+        s.restore(path)
+        await s.ready("face")
+        await s.ready("ocr")
+        await m.manage({"action": "start", "target": "ocr"})
+        assert set(s.leases) == {"face"}
+        s.leases.clear()
+        s.restore(path)
+        assert set(s.leases) == {"face"}
+        m.running["face"] = "replacement"
+        await s.release("face")
+        assert not s.leases
+        assert set(m.running) == {"face", "ocr"}
+        await s.ready("clip")
+        m.metrics["clip"]["active"] = 1
+        await s.reclaim("qwen38")
+        assert "clip" in m.running
+        m.metrics["clip"]["active"] = 0
+        await m.manage({"action": "start", "target": "qwen38"})
+        assert "clip" not in m.running
+        assert set(m.running) == {"face", "ocr", "qwen38"}
+
+    asyncio.run(scenario())
+
+
+class Incoming:
+    content_length = 1
+
+    @property
+    def content(self):
+        return self
+
+    async def iter_chunked(self, size):
+        yield b"a"
+
+
+def test_priority_timeout_and_cancellation(manager):
+    async def scenario():
+        m = manager
+        s = m.scheduler
+        m.running["clip"] = "pinned"
+        m.metrics["qwen4"]["active"] = 1
+
+        async def use():
+            async with s.admit("clip", Incoming()):
+                return True
+
+        first = asyncio.create_task(use())
+        await asyncio.sleep(0.02)
+        assert s.gpu.locked() and not first.done()
+        first.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await first
+        assert not s.gpu.locked() and not s.buffered
+        assert not m.metrics["clip"]["queued"]
+        s.policy["queue_seconds"] = 0.02
+        with pytest.raises(Deferred, match="timed out"):
+            await use()
+        assert m.metrics["clip"]["timeouts"] == 1
+        m.metrics["qwen4"]["active"] = 0
+        assert await use()
+        assert not s.leases and not m.calls
+
+    asyncio.run(scenario())
+
+
+def test_whisper_waits_for_owner(manager, monkeypatch):
+    async def scenario():
+        async def owner(name):
+            return "qwen4"
+
+        monkeypatch.setattr(manager, "exclusive_owner", owner)
+        s = manager.scheduler
+        s.policy["queue_seconds"] = 0.03
+        with pytest.raises(Deferred, match="qwen4"):
+            async with s.admit("whisper", Incoming()):
+                pytest.fail("Whisper admitted alongside Qwen")
+        assert not manager.calls and not s.buffered
+        assert not s.status("whisper")["reason"]
+
+    asyncio.run(scenario())
+
+
+def test_disconnect_during_start(manager, monkeypatch):
+    async def scenario():
+        m = manager
+        entered, finish = asyncio.Event(), asyncio.Event()
+        original = gateway.execute
+
+        async def delayed(req):
+            entered.set()
+            await finish.wait()
+            return await original(req)
+
+        monkeypatch.setattr(gateway, "execute", delayed)
+
+        async def request():
+            async with m.scheduler.admit("ocr", Incoming()):
+                pytest.fail("Disconnected input forwarded")
+
+        job = asyncio.create_task(request())
+        await entered.wait()
+        job.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await job
+        assert not m.scheduler.buffered
+        assert not m.metrics["ocr"]["queued"]
+        finish.set()
+        await asyncio.gather(*m.scheduler.tasks)
+        assert m.scheduler.leases["ocr"]["id"] == "ocr-id"
+        assert not m.transition
+        await m.scheduler.release("ocr")
+        assert not m.running
+
+    asyncio.run(asyncio.wait_for(scenario(), 3))
+
+
+def test_whisper_reclaims_idle_vision(manager, monkeypatch):
+    async def scenario():
+        m = manager
+        await m.scheduler.ready("face")
+
+        async def owner(name):
+            return "face" if "face" in m.running else None
+
+        monkeypatch.setattr(m, "exclusive_owner", owner)
+        async with m.scheduler.admit("whisper", Incoming()):
+            assert set(m.running) == {"whisper"}
+            assert not m.scheduler.status("whisper")["reason"]
+        m.scheduler.last["whisper"] -= 61
+        await m.scheduler.expire()
+        assert not m.running
+
+    asyncio.run(asyncio.wait_for(scenario(), 4))
