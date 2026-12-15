@@ -58,6 +58,7 @@ Run `aimgr telemetry` on the AI host for all workers or `aimgr telemetry qwen4` 
 | Request | Result |
 | --- | --- |
 | `GET /v1/telemetry` | Current hardware, history status, gateway counters per worker, pending transitions, available Qwen4 performance counters and Qwen3.8 cache coverage count |
+| `GET /v1/telemetry?detail=workers` | On-demand snapshot with device and lifecycle state per worker. Legacy standalone diary processes are reported only while holding the ROCm device. |
 | `GET /v1/telemetry/stream` | Newline-delimited JSON with schema `urn:aimgr:telemetry:v1`. Apply each present hardware or cache field, retain omitted fields and expire fields set to null. |
 
 The stream shares one GPU reader across subscribers. It samples temperatures, fan and VRAM at 4 Hz while subscribed and 1 Hz when idle. Full diagnostic readings are recorded once per second in two rotating 32 MiB files under `~/.local/state/aimgr/gpu-hardware/`. Only the manager should own the history lock. The writer holds an exclusive lock to prevent multiple samplers from appending to the same history.

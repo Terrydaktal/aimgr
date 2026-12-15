@@ -5,6 +5,7 @@ import json
 import logging
 import time
 from contextlib import suppress
+from pathlib import Path
 
 from aiohttp import web
 from . import cache
@@ -14,6 +15,17 @@ from .inference import NativeStats
 
 LOG = logging.getLogger(__name__)
 SCHEMA = "urn:aimgr:telemetry:v1"
+
+
+def archive_uses_gpu(pid, proc=Path("/proc")):
+    """The separate diary controller starts one ROCm child per recording."""
+    children = proc / str(pid) / "task" / str(pid) / "children"
+    for child in children.read_text().split():
+        for fd in (proc / child / "fd").iterdir():
+            with suppress(FileNotFoundError):
+                if str(fd.readlink()) == "/dev/kfd":
+                    return True
+    return False
 
 
 class Hub:
@@ -26,6 +38,39 @@ class Hub:
         self.native = NativeStats()
         self.history_active = False
         self.slow = {}
+        self.worker_probe = None
+
+    async def worker_status(self):
+        # Only explicit status requests need systemd and worker probes. Share
+        # concurrent lookups without making the sensor stream poll services.
+        if self.worker_probe is None or self.worker_probe.done():
+            self.worker_probe = asyncio.create_task(self._inspect_workers())
+        return await asyncio.shield(self.worker_probe)
+
+    async def _inspect_workers(self):
+        mgr = self.manager
+        results = await asyncio.gather(
+            *(mgr.inspect(name) for name in mgr.workers),
+            mgr.unit_info("diarise-archive.service"),
+            return_exceptions=True,
+        )
+        # Never expose unit names, paths, model arguments or diagnostic text.
+        fields = ("kind", "device", "state", "worker_state", "in_flight", "waiting")
+        rows = {
+            name: {key: info[key] for key in fields if key in info}
+            if isinstance(info, dict) else {"state": "unreachable"}
+            for name, info in zip(mgr.workers, results)
+        }
+        archive = results[-1]
+        if isinstance(archive, dict) and archive.get("ActiveState") == "active":
+            try:
+                if await asyncio.to_thread(archive_uses_gpu, int(archive["MainPID"])):
+                    rows["diarise-archive"] = dict(
+                        kind="transcription", device="gpu", state="generating"
+                    )
+            except (OSError, KeyError, ValueError):
+                rows["diarise-archive"] = {"state": "unreachable"}
+        return rows
 
     def publish(self, kind, value):
         if kind == "hardware" and value:

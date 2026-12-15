@@ -158,8 +158,11 @@ class Manager:
         ):
             return error("Unsupported encoding", 400)
         if request.path == "/v1/telemetry":
+            snapshot = await self.telemetry.snapshot(self.workers)
+            if request.query.get("detail") == "workers":
+                snapshot["worker_status"] = await self.telemetry.worker_status()
             return web.json_response(
-                await self.telemetry.snapshot(self.workers),
+                snapshot,
                 headers={"Cache-Control": "no-store"},
             )
         if request.path == "/v1/telemetry/stream":
@@ -253,7 +256,7 @@ class Manager:
             "--user",
             "show",
             "-p",
-            "ActiveState,InvocationID,StatusText,ExecMainStartTimestampMonotonic",
+            "ActiveState,InvocationID,StatusText,ExecMainStartTimestampMonotonic,MainPID",
             name,
             stdout=asyncio.subprocess.PIPE,
         )

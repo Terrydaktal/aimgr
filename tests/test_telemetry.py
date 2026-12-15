@@ -7,7 +7,7 @@ import aiohttp
 from aiohttp import web
 from aiohttp.test_utils import TestServer
 import gateway
-from telemetry.hub import Hub, SCHEMA
+from telemetry.hub import Hub, SCHEMA, archive_uses_gpu
 from telemetry.hardware import Sensors
 from telemetry import cache
 
@@ -84,6 +84,26 @@ def test_stream_is_loopback_only_and_single_producer(monkeypatch):
                         }
                         assert info["cache"] == {"tracked_chats": 1}
                         assert info["subscribers"] == 2
+                    assert "worker_status" not in info
+
+                    async def inspect(name):
+                        if name == "b":
+                            raise TimeoutError
+                        return dict(kind="chat", state="ready", device="gpu", unit="private")
+
+                    async def unit_info(name):
+                        return {"ActiveState": "inactive"}
+
+                    monkeypatch.setattr(mgr, "inspect", inspect)
+                    monkeypatch.setattr(mgr, "unit_info", unit_info)
+                    detail = server.make_url("/v1/telemetry?detail=workers")
+                    async with client.get(detail) as response:
+                        info = await response.json()
+                        assert info["worker_status"] == {
+                            "a": {"kind": "chat", "state": "ready", "device": "gpu"},
+                            "b": {"state": "unreachable"},
+                        }
+                        assert "private" not in json.dumps(info)
                     mgr.telemetry.publish("hardware", {"fan_percent": 42})
                     while True:
                         event = json.loads(
@@ -140,3 +160,25 @@ def test_disk_inventory_does_not_keep_an_offline_worker_live():
     assert not cache.has_live_status({"updated_at": float("nan")}, None, 100)
     assert cache.has_live_status({"updated_at": 99}, disk, 100)
     assert cache.has_live_status({"updated_at": 30}, {"live": True}, 100)
+
+
+def test_diary_controller_only_counts_with_a_gpu_worker(tmp_path, monkeypatch):
+    task = tmp_path / "33/task/33"
+    task.mkdir(parents=True)
+    (task / "children").write_text("42 ")
+    descriptors = tmp_path / "42/fd"
+    descriptors.mkdir(parents=True)
+    (descriptors / "1").symlink_to("/dev/null")
+    assert not archive_uses_gpu(33, tmp_path)
+    (descriptors / "2").symlink_to("/dev/kfd")
+    assert archive_uses_gpu(33, tmp_path)
+
+    async def unit_info(name):
+        assert name == "diarise-archive.service"
+        return {"ActiveState": "active", "MainPID": "33"}
+
+    monkeypatch.setattr("telemetry.hub.archive_uses_gpu", lambda pid: archive_uses_gpu(pid, tmp_path))
+    hub = Hub(SimpleNamespace(workers={}, unit_info=unit_info))
+    assert asyncio.run(hub.worker_status()) == {
+        "diarise-archive": {"kind": "transcription", "device": "gpu", "state": "generating"}
+    }
