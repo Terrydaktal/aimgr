@@ -4,13 +4,13 @@
   "legacy_unit": "qwen38-radiance.service",
   "pins": {
     "MODEL_ID": "qwen3.8-27b-uncensored-mxfp4-public-snapshot-candidate",
-    "SNAPSHOT_ABI": "cf1db0a9d7ea0ef6d4360b232cbbfbd4fdbba2c6435d6110776dc3351c7369d2",
+    "SNAPSHOT_ABI": "ba6bfca23e1f1b1dd8489f4c9f238d32738439f40b814045bbee513455f0e84d",
     "SNAPSHOT_DATA_ABI": "c950b8bd7955820b387d91f7d66d10749ce53dec3af78c5dc4c4b8fe751fda1d",
     "SNAPSHOT_PATCH_SHA256": "d3f67e813275bf8331e2d586e74c6e466307d39f0953396431c8c00c501259dd",
-    "REMOTE_LAUNCHER_SHA256": "544f6a57632767b3fccd2d077f7fd773487531bacffc5050a31c7e584d44c1e0",
+    "REMOTE_LAUNCHER_SHA256": "a55fad583cd5ca814711ea6adbedaa2a20b8b8a6536301bf9987013f9090a6a2",
     "IMAGE_ID": "4adbeb66552ed76b329734ee5e830d79ed22961662b886e5029c9920d1bdb7cf",
     "REMOTE_PORT": "8080",
-    "REMOTE_ROOT": "/mnt/ai-nvme/llm/qwen/services/qwen3.8/releases/layout-cf1db0a9d7ea0ef6",
+    "REMOTE_ROOT": "/mnt/ai-nvme/llm/qwen/services/qwen3.8/releases/disk-preview-ba6bfca23e1f1b1d",
     "REMOTE_CACHE": "/mnt/ai-nvme/llm/qwen/state/qwen3.8",
     "CONTAINER": "qwen38-27b-uncensored-mxfp4-public-snapshot-candidate"
   },
