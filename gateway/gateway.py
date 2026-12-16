@@ -209,7 +209,8 @@ class Manager:
                         and response.headers.get("X-Aimgr-Recycle") == "1"
                     ):
                         await self.scheduler.background(
-                            self.scheduler.release(name, recycle=True)
+                            self.scheduler.release(name, recycle=True),
+                            wait_on_cancel=True,
                         )
                     return response
             except Deferred as exc:

@@ -116,12 +116,19 @@ class Scheduler:
             )
         return result
 
-    async def background(self, operation):
+    async def background(self, operation, *, wait_on_cancel=False):
         # A client disconnect must not cancel systemctl halfway through a start.
         task = asyncio.create_task(operation)
         self.tasks.add(task)
         task.add_done_callback(self.tasks.discard)
-        return await asyncio.shield(task)
+        try:
+            return await asyncio.shield(task)
+        except asyncio.CancelledError:
+            # Short-lived HTTP clients can close immediately after the last
+            # response byte. Keep the worker lane until recycling finishes.
+            if wait_on_cancel:
+                await asyncio.shield(task)
+            raise
 
     async def release(self, name, *, recycle=False):
         m = self.manager

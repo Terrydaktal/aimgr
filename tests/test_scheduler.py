@@ -300,3 +300,47 @@ def test_whisper_discovery_admission_and_batch_recycle(manager):
                 assert clients["tgbackman"] == {"active": 0, "queued": 0, "requests": 1}
 
     asyncio.run(scenario())
+
+
+def test_disconnect_after_batch_keeps_lane_until_recycled(manager, monkeypatch):
+    class Batch(Incoming):
+        method = "POST"
+        host = "127.0.0.1"
+        raw_path = path = "/transcribe_batch"
+
+    async def scenario():
+        entered, finish = asyncio.Event(), asyncio.Event()
+        original = manager.scheduler.release
+
+        async def delayed(name, *, recycle):
+            entered.set()
+            await finish.wait()
+            await original(name, recycle=recycle)
+
+        async def forward(request, name, payload):
+            return web.Response(headers={"X-Aimgr-Recycle": "1"})
+
+        monkeypatch.setattr(manager.scheduler, "release", delayed)
+        monkeypatch.setattr(manager, "forward", forward)
+        first = asyncio.create_task(manager.proxy(Batch()))
+        await entered.wait()
+        first.cancel()  # The client closes its connection after receiving the body.
+        await asyncio.sleep(0)
+        try:
+            assert manager.scheduler.lanes["whisper"].locked()
+            second = asyncio.create_task(manager.proxy(Batch()))
+            await asyncio.sleep(0)
+            assert manager.metrics["whisper"]["queued"] == 1
+        finally:
+            finish.set()
+        with pytest.raises(asyncio.CancelledError):
+            await first
+        await second
+        assert [c["action"] for c in manager.calls] == [
+            "start",
+            "stop",
+            "start",
+            "stop",
+        ]
+
+    asyncio.run(asyncio.wait_for(scenario(), 3))
