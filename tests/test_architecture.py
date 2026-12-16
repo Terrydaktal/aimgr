@@ -7,10 +7,11 @@ import os
 import tarfile
 
 import adapters
-import deploy
-import gateway
 import maintenance
 import pytest
+
+import deploy
+import gateway
 import registry
 
 
@@ -58,6 +59,12 @@ def test_manager_bundle_and_client_contract():
             "maintenance.py",
         } <= set(bundle.getnames())
         assert json.load(bundle.extractfile("registry.json")) == cfg
+        assert cfg["shared"] == "shared"
+        for unit in ("aimgr-vision@.service", "aimgr-vision-gpu@.service"):
+            contents = bundle.extractfile(unit).read().decode()
+            for path in ("runtime/vision-rocm/releases/", "services/vision/releases/"):
+                assert f'{cfg["drive"]}/shared/{path}' in contents
+            assert "containers/shared" not in contents
     assert all(row["adapter"] in adapters.TYPES for row in cfg["workers"].values())
 
 

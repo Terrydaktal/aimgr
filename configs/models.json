@@ -1,6 +1,6 @@
 {
   "drive": "/mnt/ai-nvme",
-  "shared": "containers/shared",
+  "shared": "shared",
   "legacy_unit": "qwen38-radiance.service",
   "pins": {
     "MODEL_ID": "qwen3.8-27b-uncensored-mxfp4-public-snapshot-candidate",

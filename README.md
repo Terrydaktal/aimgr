@@ -40,7 +40,7 @@ ssh ai aimgr health qwen4
 ssh ai aimgr telemetry
 ```
 
-Use a normal `python3 deploy.py` deployment to run retention after activation. Installed manager releases live under `~/.local/share/aimgr/releases/` on the AI system drive. The shared worker and its locked environment have separate IDs in `vision-release.json`. Their release trees are under `/mnt/ai-nvme/containers/shared/{services/vision,runtime/vision-rocm}/`. Units pin absolute paths to release directories. Models stay under the corresponding workload on the AI drive. The old vision paths resolve into `containers/shared/rollback/` for retained installations.
+Use a normal `python3 deploy.py` deployment to run retention after activation. Installed manager releases live under `~/.local/share/aimgr/releases/` on the AI system drive. The shared worker and its locked environment have separate IDs in `vision-release.json`. Their release trees are under `/mnt/ai-nvme/shared/{services/vision,runtime/vision-rocm}/`. Units pin absolute paths to release directories. Models stay under the corresponding workload on the AI drive. Both shared directories keep `current` and `previous` release links. The `containers/` tree holds Podman storage.
 
 For a manager rollback, use the saved previous release directory on the AI host and run its own `python3 deploy.py install --keep-releases` when the gateway is idle. Verify hardware and engine paths before crossing a storage migration. The engine checkout documents the Qwen release layout and data ABI in `docs/RELEASE_LAYOUT.md`.
 
