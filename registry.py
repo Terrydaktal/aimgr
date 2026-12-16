@@ -41,7 +41,7 @@ def generate():
         raise ValueError("GPU sharing requires a configured fleet adapter")
     if not re.fullmatch(r"/[a-zA-Z0-9_/-]+", policy["drive"]):
         raise ValueError("Invalid storage root")
-    if policy["shared"] not in {"shared", "containers/shared"}:
+    if policy["shared"] != "shared":
         raise ValueError("Invalid shared worker location")
     workers = {}
     for name, row in profiles.items():

@@ -219,15 +219,9 @@ def install(*, prepare=False, keep_releases=False):
     if not (vision / "ready").exists():
         for name, data in inputs.items():
             replace(vision / name, data)
-        # Reuse the original ROCm installation only for its exact lock. Never
-        # sync into that environment while a prior release still depends on it.
-        if (base / ".venv/bin/python").exists() and all(
-            (base / k).is_file() and (base / k).read_bytes() == v
-            for k, v in inputs.items()
-        ):
-            link(vision / ".venv", base / ".venv")
-        else:
-            sync_env(vision, drive)
+        # Console scripts embed the absolute environment path. Build each
+        # release in place, sharing wheel contents via the drive's uv cache.
+        sync_env(vision, drive)
     run(
         vision / ".venv/bin/python",
         "-c",
