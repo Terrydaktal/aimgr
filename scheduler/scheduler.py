@@ -39,6 +39,7 @@ class Scheduler:
         }
         self.gpu = asyncio.Lock()
         self.buffered = 0
+        self.clients = {name: {} for name in self.lanes}
         self.leases = {}
         self.start_times = {}
         self.path = None
@@ -87,6 +88,14 @@ class Scheduler:
         self.reason[name] = report.get("fallback_reason")
         self.save()
 
+    def breakdown(self, name):
+        if name not in self.clients:
+            return {}
+        return {
+            "clients": {k: dict(v) for k, v in self.clients[name].items()},
+            "waiting_for": self.waiting.get(name),
+        }
+
     def status(self, name):
         stats = self.manager.metrics[name]
         result = {
@@ -94,6 +103,7 @@ class Scheduler:
             "requests": stats["requests"],
             "last_request": stats["last_request"],
             "automatic": name in self.leases,
+            **self.breakdown(name),
             "reason": self.waiting.get(name) or self.reason.get(name),
         }
         if name in self.leases and not stats["queued"] and not stats["active"]:
@@ -311,6 +321,13 @@ class Scheduler:
         ):
             stats["rejected"] += 1
             raise Deferred("Background queue full", 429)
+        # Advisory attribution only. Never use client labels for priority,
+        # authorisation or placement, or retain arbitrary request headers.
+        label = request.headers.get("X-Aimgr-Client")
+        if label not in {"diarise", "tgbackman", "iris"}:
+            label = "other"
+        client = self.clients[name].setdefault(label, {"active": 0, "queued": 0, "requests": 0})
+        client["queued"] += 1
         self.buffered += reserve
         stats["queued"] += 1
         pending = True
@@ -346,6 +363,9 @@ class Scheduler:
                     raise Deferred(f"{name} is changing state")
                 self.waiting.pop(name, None)
                 stats["queued"] -= 1
+                client["queued"] -= 1
+                client["active"] += 1
+                client["requests"] += 1
                 pending = False
                 stats["last_wait_ms"] = round((time.monotonic() - start) * 1000)
                 yield body
@@ -353,4 +373,7 @@ class Scheduler:
             self.buffered -= reserve
             if pending:
                 stats["queued"] -= 1
+                client["queued"] -= 1
+            else:
+                client["active"] -= 1
             self.last[name] = time.monotonic()

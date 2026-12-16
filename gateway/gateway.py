@@ -59,6 +59,7 @@ HOP = {
     "expect",
     "cookie",
     "set-cookie",
+    "x-aimgr-client",
 }
 
 

@@ -18,7 +18,7 @@ SCHEMA = "urn:aimgr:telemetry:v1"
 
 
 def archive_uses_gpu(pid, proc=Path("/proc")):
-    """The separate diary controller starts one ROCm child per recording."""
+    """Detect legacy archive workers still holding ROCm outside the manager."""
     children = proc / str(pid) / "task" / str(pid) / "children"
     for child in children.read_text().split():
         for fd in (proc / child / "fd").iterdir():
@@ -172,7 +172,9 @@ class Hub:
             "hardware": self.latest("hardware"),
             "history_active": self.history_active,
             "subscribers": len(self.listeners),
-            "workers": {n: dict(mgr.metrics[n]) for n in names},
+            "workers": {
+                n: {**mgr.metrics[n], **mgr.scheduler.breakdown(n)} for n in names
+            },
             "transition": dict(mgr.transition),
             "draining": sorted(mgr.draining),
         }

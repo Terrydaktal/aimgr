@@ -134,6 +134,10 @@ def test_pins_and_restart(manager, tmp_path):
 
 
 class Incoming:
+    @property
+    def headers(self):
+        return {"X-Aimgr-Client": "diarise"}
+
     path = "/transcribe_segments"
     content_length = 1
 
@@ -188,6 +192,11 @@ def test_whisper_waits_for_owner(manager, monkeypatch):
                 pytest.fail("Whisper admitted alongside Qwen")
         assert not manager.calls and not s.buffered
         assert not s.status("whisper")["reason"]
+        assert s.status("whisper")["clients"]["diarise"] == {
+            "active": 0,
+            "queued": 0,
+            "requests": 0,
+        }
 
     asyncio.run(scenario())
 
@@ -248,6 +257,7 @@ def test_whisper_reclaims_idle_vision(manager, monkeypatch):
 def test_whisper_discovery_admission_and_batch_recycle(manager):
     async def scenario():
         async def batch(request):
+            assert "X-Aimgr-Client" not in request.headers
             assert await request.json() == {"fake": True}
             return web.json_response({"ok": True}, headers={"X-Aimgr-Recycle": "1"})
 
@@ -284,5 +294,9 @@ def test_whisper_discovery_admission_and_batch_recycle(manager):
             async with manager.scheduler.lanes["whisper"]:
                 assert manager.running["whisper"] == "manual"
                 assert manager.metrics["whisper"]["requests"] == 2
+                snapshot = await manager.telemetry.snapshot(["whisper"])
+                clients = snapshot["workers"]["whisper"]["clients"]
+                assert set(clients) == {"tgbackman", "other"}
+                assert clients["tgbackman"] == {"active": 0, "queued": 0, "requests": 1}
 
     asyncio.run(scenario())
