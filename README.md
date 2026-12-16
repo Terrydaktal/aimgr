@@ -8,7 +8,7 @@ The manager on the AI host routes model requests, allocates GPU capacity and coo
 ~/Dev/
 ├── aimgr/
 │   ├── configs/       models.json and profiles.json
-│   ├── gateway/       HTTP gateway and control client
+│   ├── gateway/       HTTP gateway, host control client and desktop CLI
 │   ├── workers/       adapters, chat handover and service lifecycle
 │   ├── scheduler/     queue, GPU admission and memory limits
 │   ├── telemetry/     hardware, cache, inference, request counters, events and retention
@@ -20,6 +20,46 @@ The manager on the AI host routes model requests, allocates GPU capacity and coo
 ```
 
 The deployer packages the grouped source files as regular files in a standalone release. Set `INFERENCE_ROOT` if the engine repository is elsewhere. Deployment requires an engine checkout with the current chat release manifest, worker sources and vision lockfile.
+
+## Desktop commands
+
+Install the desktop client from this checkout. Keep the inference checkout
+beside it or set `INFERENCE_ROOT` to its location for cache commands.
+
+```sh
+mkdir -p ~/.local/bin
+ln -s "$PWD/gateway/desktop.py" ~/.local/bin/aimgr
+aimgr
+aimgr status qwen4
+aimgr llm cache list
+aimgr tunnel status
+```
+
+| Command | What it does |
+| --- | --- |
+| `aimgr` or `aimgr overview` | Display GPU use, worker names, queues and startup progress |
+| `aimgr status`, `aimgr health` | Read all worker details as JSON, optionally for one worker |
+| `aimgr current` | Show the current chat backend |
+| `aimgr metrics`, `aimgr telemetry` | Read counters or current samples |
+| `aimgr start WORKER`, `aimgr stop WORKER` | Control a worker. The aliases are `load` and `unload` |
+| `aimgr drain WORKER`, `aimgr resume WORKER` | Close or reopen admission for new requests |
+| `aimgr flush qwen38` | Publish buffered Qwen3.8 snapshots |
+| `aimgr llm cache` | Open the local cache dashboard. Use `status`, `list`, `show CHAT`, `verify CHAT`, `watch` or `audit` |
+| `aimgr llm cache clear --model all` | Preview clearing all disk snapshots. Use `qwen4` or `qwen3.8` to select one model. Stop the selected workers before repeating with `--apply`. Pi history and model weights are preserved. |
+| `aimgr llm cache delete CHAT_ID --model qwen4` | Preview removing one snapshot by full ID, preserving Pi history and other chats. Also accepts `qwen3.8`. |
+| `aimgr llm cache gc --model qwen4` | Find unpublished objects. Stop the worker before adding `--apply`. |
+| `aimgr llm cache dedupe --model qwen3.8` | Preview identical compressed files. Offline maintenance also runs every 30 minutes on ai. |
+| `aimgr llm cache clean` | Preview recognised test caches and orphaned legacy Qwen4 labels. Add `--apply` to remove eligible files. Qwen4 can stay loaded while idle. Qwen3.8 needs an unlocked store. Pi transcripts are preserved. |
+| `aimgr tunnel` | Show the desktop tunnel status. Use `status`, `start`, `stop` or `restart` |
+
+The desktop sends worker requests as JSON over SSH to the AI host's
+`aimgr request` command. It reuses the SSH control socket when available and
+can open an independent SSH connection when the tunnel is down. On the AI host,
+`aimgr` talks directly to the manager's private socket.
+
+The desktop-only `tunnel` command controls the local user service. Stopping or
+restarting it interrupts clients sharing port 18000. The desktop-only `llm cache`
+command loads the cache reader from the adjacent inference checkout.
 
 ## Request and deployment flow
 

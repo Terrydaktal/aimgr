@@ -1,0 +1,162 @@
+#!/usr/bin/env python3
+"""Desktop entry point for the aimgr worker, cache and tunnel commands."""
+
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+import control
+
+HELP = """NAME
+    aimgr - manage AI workers, inspect chat caches and control the desktop tunnel
+
+SYNOPSIS
+    aimgr [overview | status | health | metrics | telemetry] [WORKER]
+    aimgr current
+    aimgr start|load WORKER [--if-free] [--device auto|gpu|cpu]
+    aimgr stop|unload|drain|resume WORKER
+    aimgr flush qwen38
+    aimgr request < request.json
+    aimgr llm cache [status | list | show CHAT | verify CHAT | watch | audit] [OPTIONS]
+    aimgr llm cache clear --model qwen4|qwen3.8|all [--dry-run | --apply] [--json]
+    aimgr llm cache delete CHAT_ID --model qwen4|qwen3.8 [--apply]
+    aimgr llm cache gc --model qwen4 [--apply]
+    aimgr llm cache dedupe --model qwen3.8 [--apply]
+    aimgr llm cache clean [--category synthetic|diagnostics|orphaned] [--apply]
+    aimgr tunnel [status | start | stop | restart]
+
+DESCRIPTION
+    The default overview lists workers and GPU usage. Status and health show
+    worker details. Metrics reports request counters. Telemetry reports sensors
+    and inference activity. Current identifies the selected chat backend.
+
+OPTIONS
+    --if-free           Only start a chat worker if the GPU is available.
+    --device DEVICE     Choose placement for a vision worker.
+    -h, --help          Show help. See also aimgr llm cache --help.
+
+OPERATION
+    Run aimgr overview to see worker names. Load and unload are aliases for
+    start and stop. Drain blocks new requests and resume admits them again.
+    Flush publishes buffered Qwen3.8 checkpoints. Request accepts manager JSON.
+    Cache clear previews snapshot removal. Stop selected workers before --apply.
+    aimgr llm cache opens the desktop dashboard. aimgr cache is an alias.
+    Tunnel controls the shared user service.
+
+EXAMPLES
+    aimgr
+    aimgr status qwen4
+    aimgr start qwen4 --if-free
+    aimgr llm cache audit
+    aimgr tunnel status
+
+FILES
+    ~/.config/systemd/user/aimgr-tunnel.service
+    $XDG_RUNTIME_DIR/aimgr-tunnel/ssh
+
+PATHS
+    SSH host ai runs ~/.local/bin/aimgr. INFERENCE_ROOT selects the inference
+    checkout for cache inspection. It defaults to the sibling inference folder.
+
+SECURITY NOTES
+    Worker requests use SSH and the remote private control socket. Stopping or
+    restarting the tunnel interrupts every client sharing port 18000.
+
+EXIT STATUS
+    Worker, cache and systemd exit codes are preserved. SSH errors return 255.
+    Invalid commands and unavailable local dependencies return 2.
+
+AUTHORS
+    aimgr maintainers.
+"""
+
+LLM_USAGE = "usage: aimgr llm cache [COMMAND] [OPTIONS]\nRun aimgr llm cache --help for details."
+TUNNEL_USAGE = "usage: aimgr tunnel [status | start | stop | restart]"
+
+
+def tunnel(argv):
+    if argv in (["--help"], ["-h"]):
+        print(TUNNEL_USAGE)
+        return 0
+    action = argv[0] if argv else "status"
+    if len(argv) > 1 or action not in {"status", "start", "stop", "restart"}:
+        print(TUNNEL_USAGE, file=sys.stderr)
+        return 2
+    return subprocess.run(
+        ["/usr/bin/systemctl", "--user", "--no-pager", action, "aimgr-tunnel.service"],
+        check=False,
+    ).returncode
+
+
+def cache(argv):
+    default = Path(__file__).resolve().parents[2] / "inference"
+    src = Path(os.environ.get("INFERENCE_ROOT", default)).expanduser() / "src"
+    if not (src / "qwen_r9700_lab/kv_cache.py").is_file():
+        print("aimgr llm cache: set INFERENCE_ROOT to the inference checkout", file=sys.stderr)
+        return 2
+    sys.path.insert(0, str(src))
+    from qwen_r9700_lab import kv_cache
+
+    return kv_cache.main(argv, prog="aimgr llm cache")
+
+
+def worker(argv):
+    args = control.parse_args(argv or ["overview"])
+    runtime = Path(os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}"))
+    # OpenSSH reuses the service's master when present. A stopped tunnel still
+    # permits an independent SSH control connection to the same host.
+    cmd = [
+        "/usr/bin/ssh",
+        "-T",
+        "-o",
+        "BatchMode=yes",
+        "-o",
+        "StrictHostKeyChecking=yes",
+        "-o",
+        "ConnectTimeout=5",
+        "-S",
+        str(runtime / "aimgr-tunnel/ssh"),
+        "ai",
+        "~/.local/bin/aimgr request",
+    ]
+    # The remote command is constant. Send user-supplied values only on stdin.
+    payload = None if args.action == "request" else json.dumps(vars(args)).encode()
+    overview = args.action == "overview"
+    proc = subprocess.run(
+        cmd, input=payload, stdout=subprocess.PIPE if overview else None, check=False
+    )
+    if overview and proc.returncode == 0:
+        control.overview(json.loads(proc.stdout))
+    return proc.returncode
+
+
+def main(argv=None):
+    argv = sys.argv[1:] if argv is None else argv
+    try:
+        if argv[:1] == ["cache"]:
+            argv = ["llm", *argv]
+        if argv[:1] == ["llm"]:
+            if argv[1:2] == ["cache"]:
+                return cache(argv[2:])
+            if argv[1:] in ([], ["--help"], ["-h"]):
+                print(LLM_USAGE)
+                return 0
+            print(LLM_USAGE, file=sys.stderr)
+            return 2
+        if argv[:1] == ["tunnel"]:
+            return tunnel(argv[1:])
+        if "--help" in argv or "-h" in argv:
+            print(HELP, end="")
+            return 0
+        return worker(argv)
+    except (OSError, ValueError, KeyError) as error:
+        print(f"aimgr: {error}", file=sys.stderr)
+        return 2
+    except KeyboardInterrupt:
+        return 130
+
+
+if __name__ == "__main__":
+    sys.exit(main())

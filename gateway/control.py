@@ -40,7 +40,7 @@ def overview(report):
         )
 
 
-def main():
+def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "action",
@@ -68,7 +68,11 @@ def main():
         choices=("auto", "gpu", "cpu"),
         help="Vision start policy (default: auto)",
     )
-    args = parser.parse_args()
+    return parser.parse_args(argv)
+
+
+def main():
+    args = parse_args()
     try:
         payload = (
             sys.stdin.buffer.read(4096)
