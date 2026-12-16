@@ -51,6 +51,25 @@ Run `uv run --frozen python -m pytest -q --standalone` to exercise the real gate
 The desktop SSH unit lives in `deployment/aimgr-tunnel.service`. Link it with `systemctl --user link "$PWD/deployment/aimgr-tunnel.service"`, reload user units and enable it with `systemctl --user enable --now aimgr-tunnel.service` on the desktop. It forwards the loopback endpoint and exposes a user-only SSH control socket. The AI host runs `aimgr.service`, reads `~/.config/aimgr/registry.json` and stores runtime history under `~/.local/state/aimgr/`.
 
 
+## Shared inference clients
+
+Pi, Diarise, tgbackman and Iris use the desktop user service
+`aimgr-tunnel.service`. Its listener on `127.0.0.1:18000` forwards requests
+over SSH to aimgr on the same loopback port on the AI host. The diary archive
+controller already runs on the AI host and connects there directly.
+
+| Client | Request | Application responsibilities |
+| --- | --- | --- |
+| Diarise | `POST /transcribe_segments` | Audio windows, overlap removal, resume checkpoints and SQLite |
+| tgbackman | `POST /transcribe_segments` or `POST /transcribe_batch` | Grouping, content hashes, chunk offsets and sidecar transactions |
+| Iris | `POST /v1/vision/{clip,face,paddle,ocr,minilm}` | Scanning, frame selection, rotations, search indexes and LanceDB |
+
+`GET /v1/transcription/capabilities` returns the configured transcription
+profile without loading a model. Use the worker status endpoint for live
+readiness. Install the matching transcription-server with its batch API before
+submitting Telegram batches. The manager owns the Whisper service unit and
+enforces its 24 GiB RAM limit and zero swap allowance.
+
 ## Telemetry
 
 Run `aimgr telemetry` on the AI host for all workers or `aimgr telemetry qwen4` for one. Clients on the trusted host or desktop tunnel can use the same manager on loopback port 18000.

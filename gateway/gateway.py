@@ -30,7 +30,8 @@ NATIVE = {
     "/v1/chat/completions/" + op
     for op in ("cache-preview", "prefetch-snapshot", "warm-tool-grammar")
 }
-AUDIO = {"/transcribe_raw", "/transcribe_segments"}
+AUDIO = {"/transcribe_raw", "/transcribe_segments", "/transcribe_batch"}
+AUDIO_CAPABILITIES = "/v1/transcription/capabilities"
 READ = {"/stats", "/sessions", "/health", "/v1/models"}
 SCHEDULING = "/v1/chat/scheduling"
 ACTIONS = {
@@ -157,6 +158,21 @@ class Manager:
             or request.raw_path.split("?")[0] != request.path
         ):
             return error("Unsupported encoding", 400)
+        if request.path == AUDIO_CAPABILITIES:
+            # Discovery must neither probe the default chat model nor claim the GPU.
+            worker = self.workers.get(self.cfg.get("audio"))
+            if not worker or worker["adapter"] != "whisper":
+                return error("No Whisper worker configured", 404)
+            return web.json_response(
+                {
+                    "ok": True,
+                    "managed": True,
+                    "backend": "faster-whisper",
+                    "model": worker["model"],
+                    "endpoints": sorted(AUDIO),
+                },
+                headers={"Cache-Control": "no-store"},
+            )
         if request.path == "/v1/telemetry":
             snapshot = await self.telemetry.snapshot(self.workers)
             if request.query.get("detail") == "workers":
@@ -184,7 +200,17 @@ class Manager:
         if name in self.scheduler.lanes:
             try:
                 async with self.scheduler.admit(name, request) as payload:
-                    return await self.forward(request, name, payload)
+                    response = await self.forward(request, name, payload)
+                    # Still holding this worker's lane. Only recycle our automatic
+                    # lease, never a manually loaded or replacement invocation.
+                    if (
+                        request.path == "/transcribe_batch"
+                        and response.headers.get("X-Aimgr-Recycle") == "1"
+                    ):
+                        await self.scheduler.background(
+                            self.scheduler.release(name, recycle=True)
+                        )
+                    return response
             except Deferred as exc:
                 event(name, "admission", code=exc.status)
                 return error(str(exc), exc.status)
@@ -565,7 +591,7 @@ class Manager:
         app.cleanup_ctx.append(self.resources)
         app.cleanup_ctx.append(self.telemetry.lifecycle)
         app.on_shutdown.append(self.telemetry.shutdown)
-        for path in READ | {"/v1/telemetry", "/v1/telemetry/stream"}:
+        for path in READ | {AUDIO_CAPABILITIES, "/v1/telemetry", "/v1/telemetry/stream"}:
             app.router.add_get(path, self.proxy, allow_head=False)
         # Both capability checks and lease updates select the model by query string.
         app.router.add_get(SCHEDULING, self.proxy, allow_head=False)

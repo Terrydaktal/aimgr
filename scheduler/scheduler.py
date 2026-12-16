@@ -113,7 +113,7 @@ class Scheduler:
         task.add_done_callback(self.tasks.discard)
         return await asyncio.shield(task)
 
-    async def release(self, name):
+    async def release(self, name, *, recycle=False):
         m = self.manager
         lease = self.leases.get(name)
         if (
@@ -121,7 +121,7 @@ class Scheduler:
             or name in m.transition
             or name in m.draining
             or m.metrics[name]["active"]
-            or m.metrics[name]["queued"]
+            or (m.metrics[name]["queued"] and not recycle)
         ):
             return
         info = await m.inspect(name)
@@ -134,7 +134,11 @@ class Scheduler:
             return
         if info["worker_state"] not in ("ready", "unloaded"):
             return
-        if m.metrics[name]["queued"] or m.metrics[name]["active"] or name in m.draining:
+        if (
+            (m.metrics[name]["queued"] and not recycle)
+            or m.metrics[name]["active"]
+            or name in m.draining
+        ):
             return
         self.releasing.add(name)
         try:
@@ -289,7 +293,14 @@ class Scheduler:
     async def admit(self, name, request):
         m = self.manager
         stats = m.metrics[name]
-        limit = 16 * 2**20 if m.workers[name]["kind"] == "vision" else 64 * 2**20
+        # One hour of mono 16 kHz FLAC can exceed 64 MiB. All reservations
+        # still count towards the global background buffer budget.
+        if m.workers[name]["kind"] == "vision":
+            limit = 16 * 2**20
+        elif request.path == "/transcribe_batch":
+            limit = 48 * 2**20
+        else:
+            limit = 128 * 2**20 if request.path == "/transcribe_segments" else 64 * 2**20
         size = request.content_length
         if size is not None and size > limit:
             raise Deferred("Input too large", 413)

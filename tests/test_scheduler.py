@@ -134,6 +134,7 @@ def test_pins_and_restart(manager, tmp_path):
 
 
 class Incoming:
+    path = "/transcribe_segments"
     content_length = 1
 
     @property
@@ -242,3 +243,46 @@ def test_whisper_reclaims_idle_vision(manager, monkeypatch):
         assert not m.running
 
     asyncio.run(asyncio.wait_for(scenario(), 4))
+
+
+def test_whisper_discovery_admission_and_batch_recycle(manager):
+    async def scenario():
+        async def batch(request):
+            assert await request.json() == {"fake": True}
+            return web.json_response({"ok": True}, headers={"X-Aimgr-Recycle": "1"})
+
+        app = web.Application()
+        app.router.add_post("/transcribe_batch", batch)
+        async with (
+            TestServer(app) as worker,
+            TestServer(manager.app()) as proxy,
+            aiohttp.ClientSession() as client,
+        ):
+            manager.workers["whisper"]["port"] = worker.port
+            async with client.get(
+                proxy.make_url("/v1/transcription/capabilities")
+            ) as r:
+                caps = await r.json()
+                assert caps["model"] == "large-v3" and caps["managed"]
+                assert "/transcribe_batch" in caps["endpoints"]
+                assert "loaded" not in caps
+            assert not manager.calls
+            url = proxy.make_url("/transcribe_batch")
+            async with client.post(
+                url, json={"fake": True}, headers={"X-Aimgr-Client": "tgbackman"}
+            ) as r:
+                assert await r.json() == {"ok": True}
+            async with manager.scheduler.lanes["whisper"]:
+                assert [c["action"] for c in manager.calls] == ["start", "stop"]
+            manager.running["whisper"] = "manual"
+            async with client.post(
+                url,
+                json={"fake": True},
+                headers={"X-Aimgr-Client": "private-recording"},
+            ) as r:
+                assert r.status == 200
+            async with manager.scheduler.lanes["whisper"]:
+                assert manager.running["whisper"] == "manual"
+                assert manager.metrics["whisper"]["requests"] == 2
+
+    asyncio.run(scenario())

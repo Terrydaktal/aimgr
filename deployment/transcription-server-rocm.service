@@ -4,6 +4,11 @@ ConditionPathIsMountPoint=@DRIVE@
 
 [Service]
 Type=exec
+MemoryAccounting=yes
+MemoryHigh=20G
+MemoryMax=24G
+MemorySwapMax=0
+OOMPolicy=kill
 Restart=no
 UMask=0077
 WorkingDirectory=@DRIVE@/transcription/services/transcription-server-rocm
