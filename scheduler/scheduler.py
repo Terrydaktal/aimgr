@@ -7,7 +7,7 @@ import time
 from contextlib import AsyncExitStack, asynccontextmanager
 from pathlib import Path
 
-from telemetry.usage import Usage
+from telemetry.usage import Usage, budgets, read_peaks
 
 
 class Deferred(Exception):
@@ -54,10 +54,14 @@ class Scheduler:
         self.tasks = set()
         self.retry_at = {}
         self.usage = Usage()
+        self.peaks = {}
+        self.peak_path = None
 
     def restore(self, path):
         # XDG_RUNTIME_DIR survives a manager restart but not a reboot.
         self.path = path
+        self.peak_path = path.with_name("aimgr-vision-peaks.json")
+        self.peaks = read_peaks(self.manager.workers, self.peak_path)
         if path.exists():
             data = json.loads(path.read_text())
             for name, lease in data.items():
@@ -71,6 +75,29 @@ class Scheduler:
 
     def observe(self, sample, vram):
         self.usage.sample(sample, vram)
+        changed = False
+        for name, value in (vram or {}).items():
+            if self.manager.workers[name].get("budget_mib") and value > self.peaks.get(
+                name, 0
+            ):
+                self.peaks[name] = value
+                changed = True
+        if changed and self.peak_path:
+            tmp = self.peak_path.with_suffix(".tmp")
+            try:
+                tmp.write_text(
+                    json.dumps(
+                        {
+                            n: {"model": self.manager.workers[n]["model"], "bytes": b}
+                            for n, b in self.peaks.items()
+                        }
+                    )
+                )
+                tmp.replace(self.peak_path)
+            except OSError:
+                logging.getLogger(__name__).warning(
+                    "Could not persist GPU memory peaks"
+                )
 
     def save(self):
         if self.path:
@@ -114,6 +141,11 @@ class Scheduler:
             **self.breakdown(name),
             "reason": self.waiting.get(name) or self.reason.get(name),
         }
+        if self.manager.workers[name].get("budget_mib"):
+            result["effective_budget_mib"] = budgets(self.manager.workers, self.peaks)[
+                name
+            ]
+            result["measured_peak_bytes"] = self.peaks.get(name)
         if time.monotonic() - self.usage.observed < 2.5:
             result["resident_gpu_bytes"] = self.usage.vram.get(name)
         if name in self.leases and not stats["queued"] and not stats["active"]:

@@ -35,3 +35,10 @@ def test_worker_memory_identity_and_unknowns(tmp_path):
         (p / "comm").write_text(comm)
         clients.append({"pid": pid, "vram_bytes": pid * 1024})
     assert usage.resident(workers, clients, tmp_path) == {"clip": 1024, "qwen4": 2048}
+
+
+def test_memory_budget_never_goes_below_configured_minimum():
+    workers = registry.generate()["workers"]
+    limits = usage.budgets(workers, {"clip": 2400 * usage.MIB, "ocr": usage.MIB})
+    assert limits["clip"] == 2700
+    assert limits["ocr"] == workers["ocr"]["budget_mib"]

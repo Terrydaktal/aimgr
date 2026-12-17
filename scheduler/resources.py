@@ -3,6 +3,8 @@
 import http.client
 import json
 
+from telemetry.usage import budget_path, budgets, read_peaks
+
 import chat_backend as chat
 import radiance_backend as backend
 
@@ -67,7 +69,8 @@ def vision_conflict(cfg, target):
 
     # Account for each peer's remaining budget, including workers still loading.
     # Never spend the last 3 GiB while the chat engine can grow its cache.
-    remaining = cfg["gpu"]["headroom_mib"] + worker["budget_mib"]
+    limits = budgets(workers, read_peaks(workers, budget_path()))
+    remaining = cfg["gpu"]["headroom_mib"] + limits[target]
     for name in peers:
         other = workers[name]
         reserved = 0
@@ -84,7 +87,7 @@ def vision_conflict(cfg, target):
                 connection.close()
         except (OSError, ValueError, KeyError, http.client.HTTPException):
             pass
-        remaining += max(0, other["budget_mib"] - reserved)
+        remaining += max(0, limits[name] - reserved)
     total = backend.resource_number(
         chat.GPU_USED.with_name("mem_info_vram_total"), 2**53 - 1
     )

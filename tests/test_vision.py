@@ -4,8 +4,9 @@ import asyncio
 import http.client
 from types import SimpleNamespace
 
-import gateway
 import pytest
+
+import gateway
 import registry
 
 
@@ -117,3 +118,16 @@ def test_stop_checks_systemd_invocation(host):
             {"target": "face", "action": "stop", "expected_invocation": "previous"},
             host.cfg,
         )
+
+
+def test_learned_budget_changes_real_placement(host, tmp_path, monkeypatch):
+    import json
+
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path))
+    w = host.workers["clip"]
+    req = {"target": "clip", "action": "start"}
+    assert host.life.vision(req, host.cfg)[1]["device"] == "gpu"
+    (tmp_path / "aimgr-vision-peaks.json").write_text(
+        json.dumps({"clip": {"model": w["model"], "bytes": 4096 * 2**20}})
+    )
+    assert host.life.vision(req, host.cfg)[1]["device"] == "cpu"

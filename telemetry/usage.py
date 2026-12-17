@@ -9,6 +9,11 @@ from pathlib import Path
 MIB = 1024**2
 
 
+def budget_path():
+    runtime = Path(os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}"))
+    return runtime / "aimgr-vision-peaks.json"
+
+
 def resident(workers, clients, proc=Path("/proc")):
     """Use service cgroups for auxiliary workers and the container process for chat."""
     units = {w.get("gpu_unit", w.get("unit")): n for n, w in workers.items()}
@@ -119,3 +124,29 @@ class Usage:
                     for k, v in row.items()
                 }
         return result
+
+
+def budgets(workers, peaks):
+    """The configured allocation is a floor. Round peaks plus 12.5% to whole MiB."""
+    return {
+        n: max(w["budget_mib"], (peaks.get(n, 0) * 9 + 8 * MIB - 1) // (8 * MIB))
+        for n, w in workers.items()
+        if w.get("budget_mib")
+    }
+
+
+def read_peaks(workers, path):
+    import json
+
+    try:
+        data = json.loads(path.read_text())
+        return {
+            n: row["bytes"]
+            for n, row in data.items()
+            if n in workers
+            and row["model"] == workers[n]["model"]
+            and type(row["bytes"]) is int
+            and row["bytes"] > 0
+        }
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return {}

@@ -111,6 +111,13 @@ readiness. Install the matching transcription-server with its batch API before
 submitting Telegram batches. The manager owns the Whisper service unit and
 enforces its 24 GiB RAM limit and zero swap allowance.
 
+The manager uses AMD KFD memory samples to raise a vision worker's admission
+budget to its measured peak plus 12.5% when that exceeds the configured
+minimum. The global 3 GiB reserve still applies. The worker's own allocator
+limit is unchanged. Measured peaks are retained for the same model until
+reboot in `$XDG_RUNTIME_DIR/aimgr-vision-peaks.json`. Use `aimgr status clip`
+to compare `measured_peak_bytes`, `effective_budget_mib` and live placement.
+
 ## Resource accounting
 
 `aimgr usage` groups requests by application and worker. `aimgr usage whisper`
