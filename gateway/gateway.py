@@ -17,6 +17,7 @@ from telemetry.hub import Hub
 from telemetry.requests import counters, finish
 from registry import CONFIG, digest
 from scheduler import Deferred, Scheduler, gpu_stats
+from vision_cache import FrameCache, PREFIX
 
 HERE = Path(__file__).resolve().parent
 CHAT = {"/v1/chat/completions", "/v1/completions"}
@@ -60,6 +61,8 @@ HOP = {
     "cookie",
     "set-cookie",
     "x-aimgr-client",
+    "x-frame-lease",
+    "x-aimgr-profile",
 }
 
 
@@ -110,6 +113,7 @@ class Manager:
         self.jobs = set()
         self.started = time.monotonic()
         self.scheduler = Scheduler(self)
+        self.frames = FrameCache()
 
     def url(self, name):
         return f"http://127.0.0.1:{self.workers[name]['port']}"
@@ -119,7 +123,7 @@ class Manager:
         if path in AUDIO:
             return self.cfg["audio"]
         if path.startswith("/v1/vision/"):
-            return path.split("/")[-1]
+            return path.removesuffix("/batch").split("/")[-1]
         if path in LEGACY:
             return self.legacy
         model = request.query.get("model")
@@ -159,6 +163,8 @@ class Manager:
             or request.raw_path.split("?")[0] != request.path
         ):
             return error("Unsupported encoding", 400)
+        if request.path in (PREFIX+"capabilities", PREFIX+"frames", PREFIX+"release"):
+            return await self.frames.handle(request,self.workers)
         if request.path == AUDIO_CAPABILITIES:
             # Discovery must neither probe the default chat model nor claim the GPU.
             worker = self.workers.get(self.cfg.get("audio"))
@@ -176,6 +182,7 @@ class Manager:
             )
         if request.path == "/v1/telemetry":
             snapshot = await self.telemetry.snapshot(self.workers)
+            snapshot["vision_cache"] = self.frames.stats()
             if request.query.get("detail") == "workers":
                 snapshot["worker_status"] = await self.telemetry.worker_status()
             return web.json_response(
@@ -231,11 +238,16 @@ class Manager:
         first = None
         try:
             url = self.url(name) + request.raw_path
+            outgoing = headers(request.headers)
+            if request.path.startswith(PREFIX) and request.path.endswith("/batch"):
+                outgoing = [(k,v) for k,v in outgoing if k.lower() not in
+                            {"content-length","content-type"}]
+                outgoing.append(("Content-Type","application/octet-stream"))
             async with self.http.request(
                 request.method,
                 url,
                 data=body,
-                headers=headers(request.headers),
+                headers=outgoing,
                 allow_redirects=False,
             ) as upstream:
                 code = upstream.status
@@ -598,6 +610,9 @@ class Manager:
         # Both capability checks and lease updates select the model by query string.
         app.router.add_get(SCHEDULING, self.proxy, allow_head=False)
         app.router.add_post(SCHEDULING, self.proxy)
+        app.router.add_get(PREFIX+"capabilities", self.proxy, allow_head=False)
+        for route in ("frames","release","clip/batch","ocr/batch","face/batch","paddle/batch"):
+            app.router.add_post(PREFIX+route,self.proxy)
         for path in (
             CHAT
             | LEGACY

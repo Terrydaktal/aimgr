@@ -225,6 +225,8 @@ class Scheduler:
             )
 
     async def expire(self):
+        if hasattr(self.manager, "frames"):
+            self.manager.frames.expire()
         for n in list(self.leases):
             if (
                 time.monotonic() - self.last[n]
@@ -322,6 +324,9 @@ class Scheduler:
         if size is not None and size > limit:
             raise Deferred("Input too large", 413)
         reserve = size if size is not None else limit
+        batch = request.path.startswith("/v1/vision/") and request.path.endswith("/batch")
+        if batch:
+            reserve,limit = limit,64000
         if (
             stats["queued"] >= self.policy["max_pending"]
             or self.buffered + reserve > self.policy["buffer_mib"] * 2**20
@@ -350,6 +355,8 @@ class Scheduler:
                             body.extend(chunk)
                         if not body:
                             raise Deferred("Empty input", 400)
+                        if batch:
+                            body = m.frames.resolve(body)
                         await stack.enter_async_context(self.lanes[name])
                         stack.callback(self.waiting.pop, name, None)
                         device = await self.ready(name)

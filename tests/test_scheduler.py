@@ -53,6 +53,42 @@ def manager(monkeypatch):
     return m
 
 
+def test_shared_vision_batch(manager):
+    async def scenario():
+        app = web.Application()
+
+        async def echo(req):
+            return web.Response(body=await req.read())
+
+        path = "/v1/vision/clip/batch"
+        app.router.add_post(path, echo)
+        async with (
+            TestServer(app) as worker,
+            TestServer(manager.app()) as proxy,
+            aiohttp.ClientSession() as client,
+        ):
+            manager.workers["clip"]["port"] = worker.port
+            url = lambda suffix: proxy.make_url("/v1/vision/" + suffix)
+            async with client.get(url("capabilities")) as r:
+                assert (await r.json())["max_frames"] == 32 and not manager.calls
+            packet = b"[2,3]\nabcde"
+            async with client.post(url("frames"), data=b"[5]\nx") as r:
+                assert r.status == 400 and not manager.frames.used
+            async with client.post(url("frames"), data=packet) as r:
+                lease = (await r.json())["lease"]
+            for _ in range(2):
+                async with client.post(url("clip/batch"), json={"lease": lease}) as r:
+                    assert await r.read() == b"{}\n" + packet
+            async with client.post(
+                url("release"), headers={"X-Frame-Lease": lease}
+            ) as r:
+                assert r.status == 200 and not manager.frames.used
+            async with client.post(url("clip/batch"), json={"lease": lease}) as r:
+                assert r.status == 410 and not manager.scheduler.buffered
+
+    asyncio.run(scenario())
+
+
 def test_queue_and_cold_start(manager):
     async def scenario():
         m = manager

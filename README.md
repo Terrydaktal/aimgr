@@ -110,6 +110,17 @@ readiness. Install the matching transcription-server with its batch API before
 submitting Telegram batches. The manager owns the Whisper service unit and
 enforces its 24 GiB RAM limit and zero swap allowance.
 
+## Bulk vision API
+
+GET `/v1/vision/capabilities` returns the protocol and model revision without
+starting workers. POST `/v1/vision/frames` with a JSON array of byte lengths,
+newline, then the concatenated images. Check the returned packet SHA-256.
+POST JSON with the opaque lease, unique zero-based indices and size to
+`/v1/vision/{clip,face,paddle,ocr}/batch`. Correlate every response by index.
+POST `/v1/vision/release` with the X-Frame-Lease header in a finally block.
+Leases expire after five idle minutes; HTTP 410 requires a fresh upload.
+The cache is RAM-only, limited to 128 MiB and 64 leases including uploads.
+
 ## Telemetry
 
 Run `aimgr telemetry` on the AI host for all workers or `aimgr telemetry qwen4` for one. Clients on the trusted host or desktop tunnel can use the same manager on loopback port 18000.

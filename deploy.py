@@ -19,6 +19,7 @@ def bundle():
     files = {"registry.json": json.dumps(config, indent=2).encode()}
     for name in (
         "gateway.py",
+        "vision_cache.py",
         "lifecycle.py",
         "resources.py",
         "chat_backend.py",
@@ -46,6 +47,7 @@ def bundle():
     ):
         source = {
             "control.py": "gateway", "gateway.py": "gateway",
+            "vision_cache.py": "gateway",
             "lifecycle.py": "workers", "chat_backend.py": "workers", "adapters.py": "workers",
             "scheduler.py": "scheduler", "resources.py": "scheduler",
             "maintenance.py": "telemetry",
