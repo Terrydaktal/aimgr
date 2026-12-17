@@ -11,6 +11,7 @@ class Handover:
         self.m = scheduler.manager
         self.lock = asyncio.Lock()
         self.pending = 0
+        self.prepared_until = 0.0
         self.running_gpu = None
         self.parked = None
         self.last_chat = time.monotonic()
@@ -46,7 +47,11 @@ class Handover:
         }
 
     def busy(self):
-        return self.pending > 0 or self.s.chat_busy()
+        return (
+            self.pending > 0
+            or time.monotonic() < self.prepared_until
+            or self.s.chat_busy()
+        )
 
     async def borrow(self, owner):
         """Recheck state after waiting. The engine closes admission before shutdown."""
@@ -161,7 +166,7 @@ class Handover:
         await self.resume(name)
 
     @asynccontextmanager
-    async def interactive(self, name):
+    async def interactive(self, name, *, prepare=False):
         self.pending += 1
         try:
             # Do not acquire the GPU lane here. A queued background job can be
@@ -173,6 +178,9 @@ class Handover:
                     if await self.s.background(self.resume(name)):
                         break
                     await asyncio.sleep(0.25)
+            # Pi does health and answer-lease checks between preparation and
+            # submission. Hold the next GPU slot briefly across that gap.
+            self.prepared_until = time.monotonic() + 2 if prepare else 0.0
             yield
         finally:
             self.pending -= 1

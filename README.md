@@ -122,7 +122,8 @@ Both lose resident GPU and RAM state, so a restored chat can require prefill.
 
 Pi calls `POST /v1/chat/resume?model=MODEL_ID` with no body before checking
 readiness. A prompt waits for the active GPU batch to finish and takes
-priority over queued work. Only the chat temporarily displaced by aimgr is
+priority over queued work. A two-second grace period covers Pi's readiness
+checks before submission. Only the chat temporarily displaced by aimgr is
 automatically restarted. Manually stopped models stay stopped. Health and
 telemetry checks never trigger a restore. Without a new prompt, aimgr returns
 the GPU when its automatic Whisper worker expires after 60 idle seconds.

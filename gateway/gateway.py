@@ -188,7 +188,7 @@ class Manager:
             if name in self.draining:
                 return error("Chat is draining")
             try:
-                async with switch.interactive(name):
+                async with switch.interactive(name, prepare=True):
                     return web.Response(status=204)
             except TimeoutError:
                 return error("Chat timed out waiting for a safe GPU handover")

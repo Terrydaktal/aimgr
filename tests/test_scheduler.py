@@ -506,6 +506,31 @@ def test_declined_handoff_and_late_replacement(manager, monkeypatch):
     asyncio.run(scenario())
 
 
+def test_vision_queue_yields_across_pi_readiness_then_continues(manager):
+    async def scenario():
+        s = manager.scheduler
+        manager.running["clip"] = "pinned"
+        async with s.switch.interactive("qwen4", prepare=True):
+            pass
+
+        async def run():
+            async with s.admit("clip", Incoming()) as body:
+                return body
+
+        task = asyncio.create_task(run())
+        await asyncio.sleep(0.03)
+        assert not task.done()
+        async with s.switch.interactive("qwen4"):
+            await asyncio.sleep(0.11)
+            assert not task.done()
+        assert await task == b"a"
+        assert s.status("clip")["chat_yields"] == 1
+        assert not s.switch.busy()
+        assert not s.buffered
+
+    asyncio.run(asyncio.wait_for(scenario(), 2))
+
+
 def test_restore_intent_survives_manager_restart(manager, tmp_path):
     path = tmp_path / "leases.json"
     original = manager.scheduler
