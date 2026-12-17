@@ -21,6 +21,15 @@ The manager on the AI host routes model requests, allocates GPU capacity and coo
 
 The deployer packages the grouped source files as regular files in a standalone release. Set `INFERENCE_ROOT` if the engine repository is elsewhere. Deployment requires an engine checkout with the current chat release manifest, worker sources and vision lockfile.
 
+### Boundaries with inference
+
+| Component in aimgr | Responsibility | What stays in inference |
+| --- | --- | --- |
+| `workers/host_control.py` | Inspect services and containers, read host resources, lock the GPU and record detached operations | Check pinned engine identities, warm up Radiance, gate admission and flush snapshot tails before shutdown |
+| `telemetry/pi_client.py` | Consume the manager stream and publish Pi sensor and cache files | The Pi launcher supplies its authenticated SSH tunnel. The Radiance probe decodes scheduler and cache state. |
+
+The release includes the manager host code and the engine adapters it needs. The vLLM probe runs from `engines/radiance_cache_residency.py` inside that release. The desktop CLI, session indexes and Pi subscriber stay on the desktop. Existing GPU lock names and operation records are shared with earlier releases.
+
 ## Desktop commands
 
 Install the desktop client from this checkout. Keep the inference checkout

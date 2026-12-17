@@ -54,6 +54,8 @@ def test_manager_bundle_and_client_contract():
         assert "pi_model_backend.py" not in bundle.getnames()
         assert {
             "chat_backend.py",
+            "host_control.py",
+            "engines/radiance_cache_residency.py",
             "adapters.py",
             "registry.json",
             "maintenance.py",

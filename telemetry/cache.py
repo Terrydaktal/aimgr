@@ -4,9 +4,9 @@ import asyncio
 import json
 import logging
 import math
-from pathlib import Path
 import sys
 import time
+from pathlib import Path
 
 LOG = logging.getLogger(__name__)
 
@@ -28,7 +28,7 @@ async def observe(contract, publish):
     process = await asyncio.create_subprocess_exec(
         sys.executable,
         "-u",
-        str(Path(__file__).with_name("cache_probe.py")),
+        str(Path(__file__).resolve().parents[1] / "engines/radiance_cache_residency.py"),
         "0.5",
         contract["cache_root"],
         "auto",

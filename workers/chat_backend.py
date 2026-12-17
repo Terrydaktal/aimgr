@@ -79,16 +79,16 @@ def wait_for(check, deadline, message):
     raise TimeoutError(message)
 
 
-def gpu_is_free(backend):
-    used = backend.resource_number(GPU_USED, 2**53 - 1)
+def gpu_is_free(host):
+    used = host.resource_number(GPU_USED, 2**53 - 1)
     if used is None:
         raise RuntimeError("cannot verify R9700 VRAM usage")
     return used < 2 * 1024**3
 
 
-def wait_for_gpu(backend):
+def wait_for_gpu(host):
     wait_for(
-        lambda: gpu_is_free(backend),
+        lambda: gpu_is_free(host),
         time.monotonic() + 15,
         "R9700 still has at least 2 GiB in use",
     )
@@ -231,18 +231,18 @@ class LegacyBackend:
 
 
 class FleetBackend:
-    def __init__(self, name, profile, backend):
+    def __init__(self, name, profile, host):
         self.name = name
         self.profile = profile
         self.label = profile["label"]
-        self.backend = backend
+        self.host = host
         self.started_invocation = None
 
     def service(self):
-        return self.backend.managed_service_state(self.profile["unit"], self.label)
+        return self.host.managed_service_state(self.profile["unit"], self.label)
 
     def identity(self):
-        output = self.backend.inspect_container(
+        output = self.host.inspect_container(
             self.profile["container"],
             self.label,
             "--format",
@@ -555,12 +555,14 @@ class FleetBackend:
             )
 
 
-def adapters_for(backend, controller, profiles):
+def adapters_for(backend, controller, profiles, *, host=None):
+    # Older SSH callers provided both interfaces on the same module.
+    host = backend if host is None else host
     return {
         name: (
             LegacyBackend(name, profile, controller)
             if profile["adapter"] == backend.LEGACY_ADAPTER
-            else FleetBackend(name, profile, backend)
+            else FleetBackend(name, profile, host)
         )
         for name, profile in profiles.items()
     }
@@ -583,7 +585,7 @@ def observe_backends(adapters, *, if_free=False):
     return (present[0] if present else None), states
 
 
-def current_backend(backend, runtime, adapters):
+def current_backend(host, runtime, adapters):
     configured, states = observe_backends(adapters)
     report = {"backend": None, "configured_backend": configured}
     if configured:
@@ -595,24 +597,26 @@ def current_backend(backend, runtime, adapters):
                 "provider": adapter.profile["provider"],
                 "modelId": adapter.profile["model"],
             }
-    if not report["backend"] and not gpu_is_free(backend):
+    if not report["backend"] and not gpu_is_free(host):
         raise RuntimeError(
             "R9700 has at least 2 GiB in use without a verified resident model"
         )
     return report
 
 
-def current_on_host(backend, contract, profiles):
+def current_on_host(backend, contract, profiles, *, host=None):
+    host = backend if host is None else host
+
     def timed_out(_signal, _frame):
         raise TimeoutError("GPU ownership probe timed out")
 
     previous_handler = signal.signal(signal.SIGALRM, timed_out)
     signal.alarm(CURRENT_PROBE_SECONDS)
     try:
-        with backend.gpu_model_lock(read_only=True) as runtime:
+        with host.gpu_model_lock(read_only=True) as runtime:
             controller = backend.Controller(contract, read_only=True)
             report = current_backend(
-                backend, runtime, adapters_for(backend, controller, profiles)
+                host, runtime, adapters_for(backend, controller, profiles, host=host)
             )
     except ERRORS as error:
         print(f"GPU ownership probe failed: {error}", file=sys.stderr)
@@ -624,7 +628,7 @@ def current_on_host(backend, contract, profiles):
     return 0
 
 
-def handoff(backend, runtime, adapters, target, start_service, *, if_free=False):
+def handoff(host, runtime, adapters, target, start_service, *, if_free=False):
     previous, states = observe_backends(adapters, if_free=if_free)
     destination = adapters[target]
     owner = adapters.get(previous)
@@ -636,7 +640,7 @@ def handoff(backend, runtime, adapters, target, start_service, *, if_free=False)
                 raise StartupDeferred(
                     f"{previous}-active", f"{owner.label} owns the R9700."
                 )
-        elif not gpu_is_free(backend):
+        elif not gpu_is_free(host):
             raise StartupDeferred(
                 "gpu-busy", "R9700 still has at least 2 GiB in use.", GPU_BUSY
             )
@@ -669,7 +673,7 @@ def handoff(backend, runtime, adapters, target, start_service, *, if_free=False)
 
     try:
         if not if_free:
-            wait_for_gpu(backend)
+            wait_for_gpu(host)
         if should_start:
             report["invocation_id"] = destination.start(runtime, if_free=if_free)
     except ERRORS as error:
@@ -687,7 +691,7 @@ def handoff(backend, runtime, adapters, target, start_service, *, if_free=False)
             remaining, _ = observe_backends(adapters)
             if remaining:
                 raise RuntimeError(f"{adapters[remaining].label} is still running")
-            wait_for_gpu(backend)
+            wait_for_gpu(host)
             owner.start(runtime)
         except ERRORS as rollback_error:
             raise RuntimeError(
@@ -703,11 +707,12 @@ def handoff(backend, runtime, adapters, target, start_service, *, if_free=False)
     return report
 
 
-def on_host(backend, contract, profiles, target, start_service, if_free=False):
+def on_host(backend, contract, profiles, target, start_service, if_free=False, *, host=None):
+    host = backend if host is None else host
     os.umask(0o077)
     signal.signal(signal.SIGHUP, signal.SIG_IGN)
     try:
-        with backend.gpu_model_lock() as runtime:
+        with host.gpu_model_lock() as runtime:
             controller = backend.Controller(contract)
             lock = controller.lock()
             try:
@@ -717,9 +722,9 @@ def on_host(backend, contract, profiles, target, start_service, if_free=False):
                     raise ControllerLockBusy(
                         "another legacy backend operation is in progress"
                     ) from None
-                adapters = adapters_for(backend, controller, profiles)
+                adapters = adapters_for(backend, controller, profiles, host=host)
                 report = handoff(
-                    backend, runtime, adapters, target, start_service, if_free=if_free
+                    host, runtime, adapters, target, start_service, if_free=if_free
                 )
             finally:
                 os.close(lock)
@@ -729,7 +734,7 @@ def on_host(backend, contract, profiles, target, start_service, if_free=False):
         return error.status
     except ERRORS as error:
         if if_free and isinstance(
-            error, (backend.GpuModelLockBusy, ControllerLockBusy)
+            error, (host.GpuModelLockBusy, ControllerLockBusy)
         ):
             print(f"Backend startup deferred: {error}", file=sys.stderr)
             print(

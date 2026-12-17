@@ -7,8 +7,8 @@ import sys
 import time
 
 import chat_backend as chat
+import host_control
 import radiance_backend as backend
-from registry import CONFIG
 from resources import (
     check_peers,
     gpu_vision,
@@ -17,6 +17,8 @@ from resources import (
     verify_stop,
     vision_conflict,
 )
+
+from registry import CONFIG
 
 
 def vision(req, cfg):
@@ -87,7 +89,7 @@ def run(req, cfg):
     contract = dict(cfg["contract"], unit=workers[legacy]["unit"])
     target, action = req["target"], req["action"]
     if action == "current":
-        return chat.current_on_host(backend, contract, profiles)
+        return chat.current_on_host(backend, contract, profiles, host=host_control)
     if action == "guard-vision":
         if reason := vision_conflict(cfg, target):
             raise RuntimeError(reason)
@@ -106,7 +108,7 @@ def run(req, cfg):
         backend.Controller(contract).verify_release()
         return 0
     if workers[target]["kind"] == "vision":
-        with backend.gpu_model_lock():
+        with host_control.gpu_model_lock():
             return vision(req, cfg)
     if (
         action in ("start", "load", "handoff")
@@ -125,14 +127,15 @@ def run(req, cfg):
             target,
             req.get("start_service", True),
             req.get("if_free", False),
+            host=host_control,
         )
     worker = workers[target]
-    with backend.gpu_model_lock() as runtime:
+    with host_control.gpu_model_lock() as runtime:
         ctl = backend.Controller(contract)
         lock = ctl.lock()
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            adapters = chat.adapters_for(backend, ctl, profiles)
+            adapters = chat.adapters_for(backend, ctl, profiles, host=host_control)
             owner, states = chat.observe_backends(adapters)
             if worker["kind"] == "transcription":
                 if (

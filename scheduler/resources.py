@@ -3,14 +3,14 @@
 import http.client
 import json
 
-from telemetry.usage import budget_path, budgets, read_peaks
-
 import chat_backend as chat
-import radiance_backend as backend
+import host_control
+
+from telemetry.usage import budget_path, budgets, read_peaks
 
 
 def service(worker):
-    return backend.managed_service_state(worker["unit"], worker["model"])
+    return host_control.managed_service_state(worker["unit"], worker["model"])
 
 
 def check_peers(workers, target):
@@ -21,7 +21,7 @@ def check_peers(workers, target):
             and service(worker)["ActiveState"] not in chat.STOPPED
         ):
             raise RuntimeError(f"{name} owns the R9700")
-    if not chat.gpu_is_free(backend):
+    if not chat.gpu_is_free(host_control):
         raise RuntimeError("Unclaimed R9700 memory in use")
 
 
@@ -30,7 +30,7 @@ def gpu_vision(workers):
         name
         for name, worker in workers.items()
         if worker["kind"] == "vision"
-        and backend.managed_service_state(worker["gpu_unit"], name)["ActiveState"]
+        and host_control.managed_service_state(worker["gpu_unit"], name)["ActiveState"]
         not in chat.STOPPED
     ]
 
@@ -50,7 +50,7 @@ def vision_conflict(cfg, target):
     qwen = service(workers[share])
     peers = [n for n in gpu_vision(workers) if n != target]
     if qwen["ActiveState"] not in chat.STOPPED:
-        adapter = chat.FleetBackend(share, cfg["profiles"][share], backend)
+        adapter = chat.FleetBackend(share, cfg["profiles"][share], host_control)
         try:
             if qwen["ActiveState"] != "active" or not adapter.identity():
                 return "Qwen4 is changing state"
@@ -64,7 +64,7 @@ def vision_conflict(cfg, target):
             or fleet.get("doing")
         ):
             return "Qwen4 is busy or changing state"
-    elif not peers and not chat.gpu_is_free(backend):
+    elif not peers and not chat.gpu_is_free(host_control):
         return "Unclaimed R9700 memory in use"
 
     # Account for each peer's remaining budget, including workers still loading.
@@ -88,10 +88,10 @@ def vision_conflict(cfg, target):
         except (OSError, ValueError, KeyError, http.client.HTTPException):
             pass
         remaining += max(0, limits[name] - reserved)
-    total = backend.resource_number(
+    total = host_control.resource_number(
         chat.GPU_USED.with_name("mem_info_vram_total"), 2**53 - 1
     )
-    used = backend.resource_number(chat.GPU_USED, 2**53 - 1)
+    used = host_control.resource_number(chat.GPU_USED, 2**53 - 1)
     if not total or used is None or total - used < remaining * 2**20:
         return f"R9700 needs at least {remaining} MiB free for {target}"
     return None

@@ -21,6 +21,7 @@ def bundle():
         "gateway.py",
         "vision_cache.py",
         "lifecycle.py",
+        "host_control.py",
         "resources.py",
         "chat_backend.py",
         "adapters.py",
@@ -50,6 +51,7 @@ def bundle():
         source = {
             "control.py": "gateway", "gateway.py": "gateway",
             "vision_cache.py": "gateway",
+            "host_control.py": "workers",
             "lifecycle.py": "workers", "chat_backend.py": "workers", "adapters.py": "workers",
             "handover.py": "scheduler", "scheduler.py": "scheduler", "resources.py": "scheduler",
             "maintenance.py": "telemetry",
@@ -70,7 +72,7 @@ def bundle():
         files[name if name.startswith("runtime/") else Path(name).name] = (
             ROOT / name
         ).read_bytes()
-    files["telemetry/cache_probe.py"] = (
+    files["engines/radiance_cache_residency.py"] = (
         ROOT / "src/qwen_r9700_lab/radiance_cache_residency.py"
     ).read_bytes()
     env_id = hashlib.sha256(

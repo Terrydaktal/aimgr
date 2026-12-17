@@ -1,20 +1,24 @@
-"""Shared host operations extracted from the Radiance controller."""
+"""Shared host resource readings, GPU exclusion and detached worker operations.
+
+This module is also sent with the engine adapter to unmanaged SSH hosts.
+Keep its imports in the standard library.
+"""
 
 import fcntl
 import json
 import os
 import re
 import stat
+import subprocess
 import tempfile
 import time
 import uuid
+from contextlib import contextmanager
 from pathlib import Path
 
-ACTIONS = ("status", "start", "stop")
-
-
-DRM = Path("/sys/class/drm")
-MEMINFO = Path("/proc/meminfo")
+# Older clients must contend for the very same inode during a rolling upgrade.
+GPU_MODEL_LOCK = "coherence-r9700-model.lock"
+STOPPED_SERVICE_STATES = {"inactive", "failed"}
 
 
 def bounded_text(path: Path, maximum=65536):
@@ -40,11 +44,11 @@ def resource_number(path: Path, maximum):
         return None
 
 
-def host_resources():
+def host_resources(drm=Path("/sys/class/drm"), meminfo=Path("/proc/meminfo")):
     """Command-scoped sysfs/proc sample, independent of backend lifetime."""
     gpu = None
     try:
-        devices = sorted(DRM.glob("card[0-9]*/device"))[:16]
+        devices = sorted(drm.glob("card[0-9]*/device"))[:16]
     except OSError:
         devices = []
     for device in devices:
@@ -97,7 +101,7 @@ def host_resources():
     ram = None
     try:
         values = {}
-        for line in bounded_text(MEMINFO).splitlines():
+        for line in bounded_text(meminfo).splitlines():
             match = re.fullmatch(r"(MemTotal|MemAvailable):\s+([0-9]{1,16}) kB", line)
             if match:
                 values[match[1]] = int(match[2]) * 1024
@@ -129,6 +133,110 @@ def private_directory(path: Path):
         raise ValueError(f"unsafe backend control directory: {path}")
 
 
+class GpuModelLockBusy(RuntimeError):
+    """Another model operation already owns the GPU lock."""
+
+
+@contextmanager
+def gpu_model_lock(*, read_only=False):
+    runtime = Path(os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}"))
+    info = runtime.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+        raise ValueError("unsafe GPU hand-off runtime directory")
+    path = runtime / GPU_MODEL_LOCK
+    flags = os.O_RDONLY if read_only else os.O_RDWR | os.O_CREAT
+    try:
+        descriptor = os.open(path, flags | os.O_NOFOLLOW, 0o600)
+    except FileNotFoundError:
+        if not read_only:
+            raise
+        yield runtime
+        if os.path.lexists(path):
+            raise GpuModelLockBusy("the GPU model lock changed during observation")
+        return
+    try:
+        info = os.fstat(descriptor)
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or info.st_uid != os.getuid()
+            or info.st_nlink != 1
+            or info.st_mode & 0o077
+        ):
+            raise ValueError("unsafe GPU hand-off lock")
+        try:
+            mode = fcntl.LOCK_SH if read_only else fcntl.LOCK_EX
+            fcntl.flock(descriptor, mode | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise GpuModelLockBusy("another GPU model hand-off is in progress") from None
+        yield runtime
+    finally:
+        os.close(descriptor)
+
+
+def managed_service_state(unit, label):
+    result = subprocess.run(
+        [
+            "systemctl", "--user", "show", unit,
+            "--property=LoadState,ActiveState,InvocationID,Restart",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=5,
+        check=False,
+    )
+    state = dict(line.split("=", 1) for line in result.stdout.splitlines() if "=" in line)
+    if result.returncode and state.get("LoadState") != "not-found":
+        raise RuntimeError(f"cannot determine the {label} service state")
+    if state.get("ActiveState") not in {
+        "active", "activating", "deactivating", "failed", "inactive", "reloading",
+    }:
+        raise RuntimeError(f"unrecognized {label} service state")
+    return state
+
+
+def inspect_container(name, label, *options):
+    """Return Podman output, or None only for a confirmed missing container."""
+    for _ in range(2):
+        result = subprocess.run(
+            ["podman", "container", "inspect", *options, name],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        if result.returncode == 0:
+            return result.stdout
+        exists = subprocess.run(
+            ["podman", "container", "exists", name],
+            capture_output=True,
+            timeout=5,
+            check=False,
+        )
+        if exists.returncode == 1:
+            return None
+        if exists.returncode != 0:
+            break
+        # Creation can land between inspect and exists. Retry once to get the
+        # actual identity before the caller checks the pinned deployment.
+    raise RuntimeError(f"cannot inspect the {label} container")
+
+
+def require_managed_services_stopped(profiles, legacy_label, *, state_of=managed_service_state):
+    for profile in profiles:
+        label = profile["label"]
+        state = state_of(profile["unit"], label)["ActiveState"]
+        if state not in STOPPED_SERVICE_STATES:
+            raise RuntimeError(f"{label} owns the R9700. Switch to {legacy_label} before starting it.")
+        exists = subprocess.run(
+            ["podman", "container", "exists", profile["container"]],
+            capture_output=True,
+            timeout=5,
+            check=False,
+        )
+        if exists.returncode != 1:
+            raise RuntimeError(f"cannot confirm the {label} container is stopped")
+
+
 def bounded_json(path: Path, maximum=2 * 1024 * 1024):
     try:
         descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
@@ -151,7 +259,7 @@ def bounded_json(path: Path, maximum=2 * 1024 * 1024):
 class ManagedOperation:
     """Serialize worker operations and retain their progress across disconnects.
 
-    The adapter supplies status, start and stop.
+    The adapter supplies status, operation_complete, start and stop.
     """
 
     def __init__(self, directory, *, read_only=False):
@@ -240,7 +348,7 @@ class ManagedOperation:
         os.waitpid(pid, 0)
 
     def execute(self, action):
-        if action not in ACTIONS:
+        if action not in ("status", "start", "stop"):
             raise ValueError("usage: /backend [status|start|stop]")
         if action == "status":
             return self.status()
@@ -256,11 +364,7 @@ class ManagedOperation:
                     )
                 return self.status()
             current = self.status(busy_override=False)
-            if not current["pinned"]:
-                raise RuntimeError("container differs from the pinned backend")
-            if (action == "start" and current["ready"]) or (
-                action == "stop" and not current["running"]
-            ):
+            if self.operation_complete(action, current):
                 return {**current, "busy": False, "operation": None}
             self.record(
                 id=uuid.uuid4().hex,

@@ -24,9 +24,9 @@ def host(monkeypatch):
     def state(unit, model):
         return {"ActiveState": "active" if unit in active else "inactive"}
 
-    monkeypatch.setattr(life.backend, "managed_service_state", state)
+    monkeypatch.setattr(life.host_control, "managed_service_state", state)
     monkeypatch.setattr(
-        life.backend, "resource_number", lambda path, limit: memory[path.name] * 2**30
+        life.host_control, "resource_number", lambda path, limit: memory[path.name] * 2**30
     )
     monkeypatch.setattr(life.chat.FleetBackend, "identity", lambda self: True)
     monkeypatch.setattr(life.chat.FleetBackend, "fleet", lambda self: fleet)
