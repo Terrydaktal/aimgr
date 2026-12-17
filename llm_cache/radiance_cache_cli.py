@@ -17,166 +17,16 @@ from pathlib import Path
 from qwen_r9700_lab import radiance_cache_audit as audit
 from qwen_r9700_lab import radiance_memory as memory
 
-DEFAULT_ROOT = "/home/lewis/.cache/qwen-radiance-public-clean-snapshot-v1"
+from .usage import VLLM_HELP as HELP
+
+DEFAULT_ROOT = "/mnt/ai-nvme/llm/qwen/state/qwen3.8"
 DEFAULT_SESSIONS = Path.home() / ".local/state/qwen-r9700/pi-remote"
 DEFAULT_PROJECTS = Path.home() / "tasks"
+ENGINE_SESSIONS = Path.home() / "Dev/inference/.pi/sessions"
 MODEL = "qwen3.8-27b-uncensored-mxfp4-public-snapshot-candidate"
 ACTIVITY_SCHEMA = "urn:qwen-r9700:radiance-active-pi:v1"
 HISTORY_SCHEMA = "urn:qwen-r9700:pi-project-history:v1"
 AGENT_DIRECTORY = re.compile(r"agent-([1-9][0-9]{0,4})")
-HELP = """NAME
-    qwen-radiance-cache - live chat cache dashboard and snapshot inspection
-
-SYNOPSIS
-    qwen-radiance-cache [OPTIONS] [status]
-    qwen-radiance-cache [OPTIONS] show CHAT
-    qwen-radiance-cache [OPTIONS] audit [--verify]
-    qwen-radiance-cache [OPTIONS] watch [--interval SECONDS] [--count N]
-    qwen-radiance-cache [OPTIONS] list [--json]
-    qwen-radiance-cache [OPTIONS] flush --identity-json JSON [--timeout SECONDS]
-    qwen-radiance-cache [OPTIONS] purge-tests [--dry-run] [--json]
-    qwen-radiance-cache [OPTIONS] memory [--refresh | --map] [--json]
-
-DESCRIPTION
-    Show all labelled disk snapshots and local Radiance Pi chats across Pi profiles,
-    including chats with no snapshot. Show the PID and local port of each active
-    Pi process. Inspect published-block completeness, context counters, compressed/
-    raw/allocated sizes, buffered RAM tails, tensor groups, old generations,
-    abandoned temporary files, unreferenced blocks, and duplicate-content candidates.
-
-OPTIONS
-    --host HOST           SSH host (default: ai); local reads this machine.
-    --cache-root PATH     Cache root on the selected host.
-    --abi SHA256          Inspect one ABI namespace instead of all namespaces.
-    --chat CHAT           Filter by chat ID prefix, session ID, title, or directory.
-    --sessions-root PATH  Pi remote root, profile root, or sessions directory; repeatable.
-    --no-sessions         Inspect remote cache only, without local chat discovery.
-    --stale-after SECONDS Flag old unreferenced blocks (default: 300 seconds).
-    --verify              Stream/decompress payloads and check SHA-256 checksums.
-    --json                Emit structured JSON; watch emits one object per line.
-    --once                Print one snapshot instead of the terminal dashboard.
-    --interval SECONDS    Live display/read interval, 0.1-60 seconds (default: 0.1).
-    --count N             Stop watch after N refreshes; zero means until Ctrl-C.
-    --inventory-interval SECONDS
-                          Background disk audit interval, at least 5 seconds (default: 30).
-    --telemetry-state PATH
-                          Use this Pi shared telemetry directory instead of host discovery.
-    --identity-json JSON  Exact chat/generation identity for a mutating hook.
-    --timeout SECONDS     Wait up to this long for a live backend tail flush.
-    --dry-run             Preview purge-tests without changing the cache.
-    --refresh             Refresh the memory buffer inventory; wait up to 5 seconds.
-    --map                 Request an allocator map with free block sizes and owners.
-                          Requests within 10 seconds share the latest map.
-    -h, --help            Show this help.
-
-OPERATION
-    On a terminal, status opens a full-screen live dashboard. q or Escape exits;
-    arrow/Page keys scroll rows and columns, r refreshes disk inventory, and i
-    shows audit issues. --once, --json, or redirected output prints one snapshot.
-    show expands a chat's generations, tensor groups,
-    missing blocks and diagnostic paths. audit highlights issues and returns a
-    nonzero status for warnings/errors. watch uses Pi's existing singleton telemetry
-    and reads it every 100 ms. Scheduler/round events retain their native cadence;
-    Disk-head checks and temperature probes retain their existing 1-second cadence.
-    Disk sizes, cumulative traffic, local Pi metadata and audit issues refresh on
-    a separate background timer; their inventory age is shown explicitly.
-    Reopening reuses a private inventory up to 10 minutes old while live counters
-    remain current. Inventories older than the refresh interval are rescanned in
-    the background. Local chat names/context appear before a cold disk scan ends.
-    Lifetime disk traffic includes deleted chats and old data ABIs, using durable
-    counters and the retirement ledger. It is not reset by a purge or compaction.
-    purge-tests removes Synthetic release smoke and Synthetic relay probe caches
-    labelled with a qualification directory. It skips tests still in use and keeps
-    tiny deletion markers/write counters. It never removes Pi transcripts.
-    watch --json emits cache-live:v1 records containing telemetry, inventory and
-    derived chat counters. It does not launch an SSH command on each display tick.
-    Fast scans check headers under brief non-blocking chat locks. Busy chats are
-    labelled BUSY. Full verification runs outside these locks and reports races.
-    The dashboard shows CACHED when there are no cold tokens, PARTLY CACHED when
-    some context is cold (including one token), and COLD when all context is cold.
-    Unknown coverage is shown as CACHE UNKNOWN, not assumed to be cold or cached.
-    CHECKPOINT PENDING is separate: a newer buffered tail awaits disk publication.
-    The live counters clear it when that tail becomes durable. Generating/waiting
-    phases and audit warnings remain visible alongside these coverage labels.
-    Chat names occupy the first column, followed by state and the chat ID/ABI.
-    Extra disk objects remain visible; orphan assessment waits for publication.
-    In a one-shot audit, SAVED describes a healthy published checkpoint.
-    Live request phases show activity; newer turn counts alone do not imply writes.
-    A response-end checkpoint excludes the final sampled token until it is processed,
-    so an idle saved chat can correctly show one cold token.
-    Block coverage measures the published manifest, not an exact token restore
-    percentage. Published tokens and the last recorded Pi turn are separate
-    counters; the hybrid model may reuse fewer tokens than either counter.
-    memory reads the backend's shared one-second allocation report, without
-    scanning chats or snapshots. It separates live tensor allocations, allocator
-    reservations, fragmentation, peaks and known buffer sizes. --refresh requests
-    one metadata-only buffer inventory; multiple requests share the reporter.
-    Unused reservations are not a promise of safely reclaimable VRAM.
-
-EXAMPLES
-    qwen-radiance-cache
-    qwen-radiance-cache --once
-    qwen-radiance-cache show drainer
-    qwen-radiance-cache audit
-    qwen-radiance-cache audit --verify --json
-    qwen-radiance-cache watch --interval 0.1
-    qwen-radiance-cache purge-tests --dry-run
-    qwen-radiance-cache purge-tests
-    qwen-radiance-cache --abi SHA256 flush --identity-json '{...}'
-    qwen-radiance-cache --host local --cache-root /path/to/cache status
-    qwen-radiance-cache memory
-    qwen-radiance-cache memory --refresh --json
-    qwen-radiance-cache memory --map
-
-FILES
-    snapshots/<ABI>/data/qwen-chat-cache-v1/<CHAT>/chat.json
-    snapshots/<ABI>/data/qwen-chat-cache-v1/<CHAT>/generations/<GEN>/*.qkv
-    snapshots/<ABI>/data/qwen-chat-cache-v1/<CHAT>/io.json
-    snapshot-retirements.json: durable numeric traffic history for deleted caches
-    Local Pi sessions: <PROJECT>/.pi/sessions/*.jsonl
-    Legacy Pi sessions: agent-<PORT>/sessions/<PROJECT>/*.jsonl
-    Active Pi markers: agent-<PORT>/radiance-active/<PID>.json
-    Tail residency: /dev/shm/qwen-radiance-snapshot-tail.json
-    Shared Pi telemetry: $XDG_RUNTIME_DIR/qwen-radiance-gpu-temperature/<HOST-HASH>/
-    Combined live snapshot: telemetry-v1.json
-    Reusable disk inventory: inventory-<SCOPE-HASH>.json in the same private directory
-    Flush control: /dev/shm/qwen-radiance-snapshot-control-v1/
-    Memory report/control: /dev/shm/qwen-radiance-memory-v1/
-
-PATHS
-    Default remote root:
-      /home/lewis/.cache/qwen-radiance-public-clean-snapshot-v1
-    Default local Pi root:
-      ~/.local/state/qwen-r9700/pi-remote
-    Default project root:
-      ~/tasks/*/.pi/sessions
-
-SECURITY NOTES
-    status/show/audit/watch never delete, repair, or create cache files. The live
-    dashboard registers an owner-only heartbeat with Pi's existing telemetry
-    monitors; monitors and hardware probes remain shared across all windows.
-    SSH sends
-    the inspector source, not model payloads. Symlinks are skipped/reported. Payload
-    verification requires zstd on the storage host. Duplicate candidates use
-    recorded content hashes; --verify checks the actual decoded bytes. Allocated
-    bytes are stat block counts, not unique physical Btrfs/reflink ownership.
-    Activity markers contain only chat identity, PID, port, and process start time;
-    the PID and start time must still match a same-user live Pi process.
-    compact and flush with --identity-json are reserved for authenticated Pi
-    hooks and exact operator requests; both require --abi. Flush talks only to
-    the live backend through an owner-only tmpfs control directory.
-    memory reads sizes and counters only. --refresh writes an owner-only tmpfs
-    request; it never profiles GPU execution, clears caches, or reads tensor values.
-
-EXIT STATUS
-    0  Scan completed (status/show may display issues).
-    1  audit found warnings or errors.
-    2  Invalid arguments, inaccessible storage, unavailable memory report, or SSH failure.
-    130 Interrupted watch.
-
-AUTHORS
-    Qwen R9700 inference lab maintainers.
-"""
 
 
 class Parser(argparse.ArgumentParser):
@@ -260,7 +110,7 @@ def session_identity_path(path):
     return str(Path(record["identity_path"]).absolute())
 
 
-def session_info(path):
+def session_info(path, *, all_models=False):
     summary = {
         "session_file": str(path.absolute()),
         "transcript_bytes": path.stat().st_size,
@@ -270,13 +120,15 @@ def session_info(path):
     }
     header = None
     generation = "initial"
-    is_radiance = False
+    models = set()
+    has_messages = False
+    current_model = last_turn_model = None
     partial = False
     with audit.open_regular(path) as stream:
         for line in stream:
             try:
                 entry = json.loads(line)
-            except json.JSONDecodeError:
+            except (json.JSONDecodeError, UnicodeDecodeError):
                 partial = True
                 continue
             if not isinstance(entry, dict):
@@ -285,7 +137,9 @@ def session_info(path):
             if kind == "session" and isinstance(entry.get("id"), str):
                 header = entry
             elif kind == "model_change":
-                is_radiance |= entry.get("modelId") == MODEL
+                if isinstance(entry.get("modelId"), str):
+                    current_model = entry["modelId"]
+                    models.add(current_model)
             elif kind == "session_info" and entry.get("name"):
                 summary["title"] = str(entry["name"])
             elif kind == "compaction" and isinstance(entry.get("id"), str):
@@ -294,8 +148,11 @@ def session_info(path):
                 summary["last_turn_tokens"] = None
                 summary["pending_messages"] = True
             elif kind == "message" and isinstance(entry.get("message"), dict):
+                has_messages = True
                 message = entry["message"]
-                is_radiance |= message.get("model") == MODEL
+                if isinstance(message.get("model"), str):
+                    current_model = message["model"]
+                    models.add(current_model)
                 if message.get("role") in ("user", "toolResult"):
                     summary["pending_messages"] = True
                 if message.get("role") == "assistant" and message.get("stopReason") not in (
@@ -309,11 +166,15 @@ def session_info(path):
                             for key in ("input", "output", "cacheRead", "cacheWrite")
                         ]
                         if all(isinstance(v, (int, float)) and v >= 0 for v in values):
+                            last_turn_model = current_model
                             summary["last_turn_tokens"] = int(sum(values))
                             summary["last_turn_timestamp"] = entry.get("timestamp")
                             summary["pending_messages"] = False
-    if not header or not is_radiance:
+    if not header or (not all_models and MODEL not in models):
         return None
+    if all_models:
+        summary.update(models=models, current_model=current_model, last_turn_model=last_turn_model,
+                       has_messages=has_messages or partial)
     summary.update(
         id=js_digest([session_identity_path(path), header["id"]]),
         session_id=header["id"],
@@ -325,7 +186,7 @@ def session_info(path):
     return summary
 
 
-def discover_sessions(roots):
+def discover_sessions(roots, *, read_session=session_info):
     sessions, problems, seen = [], [], set()
     scan_roots = []
     for root in roots:
@@ -343,10 +204,16 @@ def discover_sessions(roots):
             scan_roots.append(root / "sessions")
         else:
             scan_roots.append(root)
-    for root in scan_roots:
+    explicit = set(scan_roots)
+    for root in dict.fromkeys(scan_roots):
         if not root.exists():
             continue
-        if root.resolve() != root:
+        physical = root.resolve()
+        if physical != root:
+            # A separately selected physical root will be visited in its own right.
+            # Never traverse an alias to discover a new session location.
+            if physical in explicit:
+                continue
             problems.append(
                 audit.issue("SESSION_SYMLINK", "Session root symlink skipped", path=root)
             )
@@ -368,7 +235,7 @@ def discover_sessions(roots):
                     if identity in seen:
                         continue
                     seen.add(identity)
-                    info = session_info(path)
+                    info = read_session(path)
                     if info:
                         sessions.append(info)
                 except (OSError, ValueError, TypeError) as error:
@@ -539,7 +406,8 @@ def collect(args, *, metadata_ready=None):
             text=True,
             capture_output=True,
             check=False,
-            timeout=45,
+            # Full payload verification streams and hashes every snapshot.
+            timeout=1800 if args.verify else 45,
         )
         if completed.returncode:
             raise ValueError(
@@ -1187,7 +1055,7 @@ def main(argv=None):
         "cache_root": DEFAULT_ROOT,
         "abi": None,
         "chat": None,
-        "sessions_root": [str(DEFAULT_PROJECTS), str(DEFAULT_SESSIONS)],
+        "sessions_root": [str(DEFAULT_PROJECTS), str(ENGINE_SESSIONS), str(DEFAULT_SESSIONS)],
         "no_sessions": False,
         "stale_after": 300,
         "verify": False,

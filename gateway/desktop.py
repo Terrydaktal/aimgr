@@ -94,15 +94,31 @@ def tunnel(argv):
 
 
 def cache(argv):
-    default = Path(__file__).resolve().parents[2] / "inference"
-    src = Path(os.environ.get("INFERENCE_ROOT", default)).expanduser() / "src"
-    if not (src / "qwen_r9700_lab/kv_cache.py").is_file():
-        print("aimgr llm cache: set INFERENCE_ROOT to the inference checkout", file=sys.stderr)
-        return 2
-    sys.path.insert(0, str(src))
-    from qwen_r9700_lab import kv_cache
+    root = Path(__file__).resolve().parents[1]
+    if str(root) not in sys.path:
+        sys.path.insert(0, str(root))
+    from llm_cache.usage import HELP, vllm_help
 
-    return kv_cache.main(argv, prog="aimgr llm cache")
+    prog = "aimgr llm cache"
+    if argv in (["-h"], ["--help"]):
+        print(HELP.replace("kv-cache", prog), end="")
+        raise SystemExit(0)
+    if argv[:1] == ["vllm"] and any(arg in {"-h", "--help"} for arg in argv[1:]):
+        print(vllm_help(prog), end="")
+        return 0
+
+    src = Path(os.environ.get("INFERENCE_ROOT", root.parent / "inference")).expanduser() / "src"
+    adapters = ("kv_cache_store", "radiance_cache_audit", "radiance_memory")
+    for name in adapters:
+        path = src / "qwen_r9700_lab" / f"{name}.py"
+        if not path.is_file():
+            print(f"{prog}: missing {path}. Set INFERENCE_ROOT to the inference checkout.", file=sys.stderr)
+            return 2
+    if str(src) not in sys.path:
+        sys.path.insert(0, str(src))
+    from llm_cache import kv_cache
+
+    return kv_cache.main(argv, prog=prog)
 
 
 def worker(argv):

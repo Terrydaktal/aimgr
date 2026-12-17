@@ -555,7 +555,21 @@ def dashboard_lines(report, sample, error, inventory, args, *, issues=False):
     return lines, header, footer
 
 
-def terminal(screen, args, reader, inventory):
+def scroll_columns(line, heading, width, offset):
+    """Keep the chat name next to values on the far side of a wide table."""
+    first = "Disk status" if "Disk status" in heading else "MODEL"
+    boundary = heading.find(first) if heading.startswith("CHAT ") else -1
+    if boundary < 1 or line.startswith(" ") or not offset:
+        return line[offset:]
+    frozen = min(boundary, width // 3)
+    if frozen < 3:
+        return line[offset:]
+    if frozen == boundary:
+        return line[:frozen] + line[frozen + offset:]
+    return line[:frozen - 2] + "… " + line[frozen + offset:]
+
+
+def terminal(screen, args, reader, inventory, render=dashboard_lines):
     """Curses updates changed cells; terminal state is restored by wrapper."""
     try:
         curses.curs_set(0)
@@ -568,17 +582,24 @@ def terminal(screen, args, reader, inventory):
         started = time.monotonic()
         inventory.refresh()
         sample, error = reader.read()
-        lines, header, footer = dashboard_lines(inventory.report, sample, error, inventory, args, issues=issues)
+        lines, header, footer = render(inventory.report, sample, error, inventory, args, issues=issues)
         height, width = screen.getmaxyx()
-        body_height = max(1, height - header - 1)
+        summary = lines[:min(header - 1, max(0, height - 4))]
+        heading = lines[header - 1]
+        body_height = max(1, height - len(summary) - 2)
         scroll = min(scroll, max(0, len(lines) - header - body_height))
-        horizontal = min(horizontal, max(0, max(map(len, lines), default=0) - max(1, width - 1)))
-        visible = lines[:header] + lines[header + scroll:header + scroll + body_height]
+        last_column = max(0, max(map(len, lines), default=0) - max(1, width - 1))
+        horizontal = min(horizontal, last_column)
+        visible = summary + [heading] + lines[header + scroll:header + scroll + body_height]
         screen.erase()
         for y, line in enumerate(visible[:max(0, height - 1)]):
+            if y >= len(summary):
+                line = scroll_columns(line, heading, width, horizontal)
+            elif len(line) >= width:
+                line = line[min(horizontal, len(line) - width + 1):]
             try:
-                screen.addnstr(y, 0, line[horizontal:] if y >= header - 1 else line,
-                               max(0, width - 1), curses.A_BOLD if y in (0, header - 1) else curses.A_NORMAL)
+                screen.addnstr(y, 0, line, max(0, width - 1),
+                               curses.A_BOLD if y in (0, len(summary)) else curses.A_NORMAL)
             except curses.error:
                 pass  # A concurrent resize may invalidate the previous bounds.
         try:
@@ -606,6 +627,11 @@ def terminal(screen, args, reader, inventory):
             scroll += body_height
         elif key == curses.KEY_PPAGE:
             scroll = max(0, scroll - body_height)
+        elif key == curses.KEY_HOME:
+            horizontal = 0
+        elif key == curses.KEY_END:
+            # Stop at the last heading. Long project paths can extend past it.
+            horizontal = max(0, len(heading) - max(1, width - 1))
         elif key == curses.KEY_RIGHT:
             horizontal += 8
         elif key == curses.KEY_LEFT:

@@ -9,7 +9,8 @@ The manager on the AI host routes model requests, allocates GPU capacity and coo
 ├── aimgr/
 │   ├── configs/       models.json and profiles.json
 │   ├── gateway/       HTTP gateway, host control client and desktop CLI
-│   ├── workers/       adapters, chat handover and service lifecycle
+│   ├── llm_cache/     desktop cache commands, dashboard, session metadata and indexes
+│   ├── workers/       adapters, chat handover, host locks and service lifecycle
 │   ├── scheduler/     queue, GPU admission and memory limits
 │   ├── telemetry/     hardware, cache, inference, request counters, events and retention
 │   ├── deployment/    systemd user services and tunnel
@@ -25,6 +26,7 @@ The deployer packages the grouped source files as regular files in a standalone 
 
 | Component in aimgr | Responsibility | What stays in inference |
 | --- | --- | --- |
+| `llm_cache/` | Parse commands, match desktop and guest sessions, render the dashboard and coordinate maintenance | Read and validate Radiance stores, account for physical objects, execute snapshot operations and audit engine memory |
 | `workers/host_control.py` | Inspect services and containers, read host resources, lock the GPU and record detached operations | Check pinned engine identities, warm up Radiance, gate admission and flush snapshot tails before shutdown |
 | `telemetry/pi_client.py` | Consume the manager stream and publish Pi sensor and cache files | The Pi launcher supplies its authenticated SSH tunnel. The Radiance probe decodes scheduler and cache state. |
 
@@ -69,7 +71,16 @@ can open an independent SSH connection when the tunnel is down. On the AI host,
 
 The desktop-only `tunnel` command controls the local user service. Stopping or
 restarting it interrupts clients sharing port 18000. The desktop-only `llm cache`
-command loads the cache reader from the adjacent inference checkout.
+command uses engine adapters from `inference/src/qwen_r9700_lab/` and local
+Pi session metadata. Both `aimgr llm cache --help` and the vLLM help work
+with aimgr alone. The alias `aimgr cache` accepts the same commands and options.
+Legacy launchers in inference delegate to this checkout. Set `AIMGR_ROOT`
+when those launchers use a different directory layout.
+`aimgr llm cache verify CHAT` explains disk compatibility and shows
+current prompt reuse when Pi or the worker can confirm it.
+`aimgr llm cache audit` checks the deployed stores independently of live
+telemetry and reports findings with exit code 1. Run `aimgr llm cache --help` for
+filters and `aimgr llm cache vllm --help` for Qwen3.8 maintenance operations.
 
 ## Request and deployment flow
 
@@ -179,7 +190,6 @@ POST JSON with the opaque lease, unique zero-based indices and size to
 POST `/v1/vision/release` with the X-Frame-Lease header in a finally block.
 Leases expire after five idle minutes; HTTP 410 requires a fresh upload.
 The cache is RAM-only, limited to 128 MiB and 64 leases including uploads.
-
 Keep lease tokens private. Use X-Aimgr-Profile: bulk for background batches.
 Frames are counted separately from HTTP requests; see last_frames,
 last_inference_ms, last_oom_reductions and vision_cache in telemetry.

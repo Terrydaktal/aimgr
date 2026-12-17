@@ -151,3 +151,41 @@ def test_cache_missing_checkout_is_local_error(
     assert desktop.main([*prefix, "list"]) == 2
     assert "INFERENCE_ROOT" in capsys.readouterr().err
     assert commands == []
+
+
+@pytest.mark.parametrize("prefix", [["llm", "cache"], ["cache"]])
+def test_cache_help_without_engine(commands, capsys, monkeypatch, prefix, tmp_path):
+    monkeypatch.setenv("INFERENCE_ROOT", str(tmp_path))
+    monkeypatch.setattr(desktop.sys, "path", desktop.sys.path.copy())
+    with pytest.raises(SystemExit) as done:
+        desktop.main([*prefix, "--help"])
+    assert done.value.code == 0
+    text = capsys.readouterr().out
+    assert "aimgr llm cache" in text and "audit" in text
+    assert desktop.main([*prefix, "vllm", "--help"]) == 0
+    assert "aimgr llm cache vllm" in capsys.readouterr().out
+    assert commands == []
+
+
+@pytest.mark.engine
+def test_cache_runs_with_only_engine_adapters(tmp_path):
+    """The real CLI must not load a legacy command or shim from inference."""
+    import os
+    import shutil
+    import sys
+    from pathlib import Path
+
+    import registry
+
+    package = tmp_path / "src/qwen_r9700_lab"
+    package.mkdir(parents=True)
+    for name in ("__init__", "kv_cache_store", "radiance_cache_audit", "radiance_memory"):
+        shutil.copyfile(registry.ROOT / "src/qwen_r9700_lab" / f"{name}.py", package / f"{name}.py")
+    result = subprocess.run(
+        [sys.executable, str(Path(desktop.__file__)), "llm", "cache", "invalid-command"],
+        env={**os.environ, "INFERENCE_ROOT": str(tmp_path), "PYTHONPATH": ""},
+        cwd=tmp_path, capture_output=True, text=True, timeout=10, check=False,
+    )
+    assert result.returncode == 2
+    assert "invalid choice" in result.stderr
+    assert "aimgr llm cache" in result.stderr
