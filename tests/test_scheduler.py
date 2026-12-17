@@ -34,7 +34,7 @@ def manager(monkeypatch):
         if req["action"] == "stop":
             assert req.get("expected_invocation") == m.running[n]
             del m.running[n]
-            return {"code": 0, "report": {}}
+            return {"code": 0, "report": {"stopped": True}}
         raise AssertionError(req)
 
     async def inspect(n):
@@ -380,3 +380,141 @@ def test_disconnect_after_batch_keeps_lane_until_recycled(manager, monkeypatch):
         ]
 
     asyncio.run(asyncio.wait_for(scenario(), 3))
+
+
+@pytest.mark.parametrize("chat", ["qwen4", "qwen38"])
+def test_audio_yields_to_chat_and_resumes_next_window(
+    manager, monkeypatch, chat, tmp_path
+):
+    async def scenario():
+        m = manager
+        s = m.scheduler
+        s.restore(tmp_path / "leases.json")
+        s.policy["chat_idle_seconds"] = 0
+        m.running[chat] = chat + "-id"
+
+        async def owner(target):
+            return next((n for n in m.running if n != target), None)
+
+        monkeypatch.setattr(m, "exclusive_owner", owner)
+        order = []
+
+        async def next_window():
+            async with s.admit("whisper", Incoming()):
+                assert set(m.running) == {"whisper"}
+                order.append("next")
+
+        async def answer():
+            async with s.switch.interactive(chat):
+                assert set(m.running) == {chat}
+                order.append("chat")
+                await asyncio.sleep(0.12)
+                assert set(m.running) == {chat}
+
+        async with s.admit("whisper", Incoming()):
+            order.append("first")
+            assert s.switch.parked == chat
+            assert s.switch.path.read_text() == chat
+            second = asyncio.create_task(next_window())
+            foreground = asyncio.create_task(answer())
+            await asyncio.sleep(0.05)
+            assert order == ["first"] and set(m.running) == {"whisper"}
+        await asyncio.gather(second, foreground)
+        assert order == ["first", "chat", "next"]
+        assert not s.buffered and not s.gpu.locked()
+        s.last["whisper"] -= 61
+        await s.expire()
+        assert (
+            set(m.running) == {chat}
+            and not s.switch.parked
+            and not s.switch.path.exists()
+        )
+        assert s.usage.report(["whisper"])["diarise"]["whisper"]["gpu_requests"] == 2
+
+    asyncio.run(asyncio.wait_for(scenario(), 8))
+
+
+def test_prompt_reclaims_before_preflight_and_ignores_manual_stop(manager, monkeypatch):
+    async def scenario():
+        m = manager
+        s = m.scheduler
+
+        async def owner(target):
+            return next((n for n in m.running if n != target), None)
+
+        monkeypatch.setattr(m, "exclusive_owner", owner)
+        async with TestServer(m.app()) as proxy, aiohttp.ClientSession() as client:
+            url = proxy.make_url("/v1/chat/resume")
+            params = {"model": m.workers["qwen4"]["model"]}
+            async with client.post(url, params=params) as response:
+                assert response.status == 204
+            assert not m.calls
+            s.switch.remember("qwen4")
+            m.running["whisper"] = "audio-id"
+            s.changed(
+                "whisper",
+                {"started": True, "InvocationID": "audio-id", "device": "gpu"},
+                True,
+            )
+            async with client.post(url, params={"model": "unknown"}) as response:
+                assert response.status == 400
+            assert not m.calls
+            async with client.post(url, params=params) as response:
+                assert response.status == 204
+            assert set(m.running) == {"qwen4"}
+            assert not s.switch.parked
+
+    asyncio.run(asyncio.wait_for(scenario(), 4))
+
+
+def test_chat_does_not_take_manually_started_audio(manager, monkeypatch):
+    async def scenario():
+        m = manager
+        m.running["whisper"] = "manual"
+
+        async def owner(name):
+            return "whisper"
+
+        monkeypatch.setattr(m, "exclusive_owner", owner)
+        s = m.scheduler
+        s.switch.remember("qwen4")
+        s.policy["queue_seconds"] = 0.05
+        with pytest.raises(TimeoutError):
+            async with s.switch.interactive("qwen4"):
+                pytest.fail("manual worker taken")
+        assert not m.calls and not s.switch.pending and s.switch.parked == "qwen4"
+
+    asyncio.run(scenario())
+
+
+def test_declined_handoff_and_late_replacement(manager, monkeypatch):
+    async def scenario():
+        m = manager
+        m.running["qwen4"] = "original"
+        s = m.scheduler
+        s.policy["chat_idle_seconds"] = 0
+
+        async def refuse(req):
+            assert req["expected_invocation"] == "original"
+            m.running["qwen4"] = "replacement"
+            return {"code": 75}
+
+        monkeypatch.setattr(gateway, "execute", refuse)
+        await s.switch.borrow("qwen4")
+        assert not s.switch.parked and m.running == {"qwen4": "replacement"}
+
+    asyncio.run(scenario())
+
+
+def test_restore_intent_survives_manager_restart(manager, tmp_path):
+    path = tmp_path / "leases.json"
+    original = manager.scheduler
+    original.restore(path)
+    original.switch.remember("qwen4")
+    original.observe(None, {"clip": 2400 * 2**20})
+    next_manager = gateway.Manager(manager.cfg)
+    next_manager.scheduler.restore(path)
+    assert next_manager.scheduler.switch.parked == "qwen4"
+    assert next_manager.scheduler.status("clip")["effective_budget_mib"] == 2700
+    next_manager.scheduler.switch.remember(None)
+    assert not original.switch.path.exists()

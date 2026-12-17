@@ -34,6 +34,7 @@ def bundle():
         "telemetry/inference.py",
         "telemetry/requests.py",
         "scheduler.py",
+        "handover.py",
         "telemetry/usage.py",
         "control.py",
         "registry.py",
@@ -50,7 +51,7 @@ def bundle():
             "control.py": "gateway", "gateway.py": "gateway",
             "vision_cache.py": "gateway",
             "lifecycle.py": "workers", "chat_backend.py": "workers", "adapters.py": "workers",
-            "scheduler.py": "scheduler", "resources.py": "scheduler",
+            "handover.py": "scheduler", "scheduler.py": "scheduler", "resources.py": "scheduler",
             "maintenance.py": "telemetry",
         }.get(name, "deployment" if name.endswith(".service") else "")
         files[name] = (HERE / source / name).read_bytes()
@@ -198,6 +199,7 @@ def install(*, prepare=False, keep_releases=False):
         info = json.loads(subprocess.check_output([current / "control.py", "metrics"]))
         if (
             info.get("transition")
+            or info.get("handover", {}).get("waiting_chat")
             or info.get("draining")
             or any(
                 row["active"] or row.get("queued") for row in info["workers"].values()

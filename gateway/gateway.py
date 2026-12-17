@@ -35,6 +35,7 @@ AUDIO = {"/transcribe_raw", "/transcribe_segments", "/transcribe_batch"}
 AUDIO_CAPABILITIES = "/v1/transcription/capabilities"
 READ = {"/stats", "/sessions", "/health", "/v1/models"}
 SCHEDULING = "/v1/chat/scheduling"
+RESUME = "/v1/chat/resume"
 ACTIONS = {
     "start",
     "stop",
@@ -171,8 +172,26 @@ class Manager:
             or request.raw_path.split("?")[0] != request.path
         ):
             return error("Unsupported encoding", 400)
-        if request.path in (PREFIX+"capabilities", PREFIX+"frames", PREFIX+"release"):
-            return await self.frames.handle(request,self.workers)
+        if request.path in (
+            PREFIX + "capabilities",
+            PREFIX + "frames",
+            PREFIX + "release",
+        ):
+            return await self.frames.handle(request, self.workers)
+        if request.path == RESUME:
+            name = self.models.get(request.query.get("model"))
+            if not name or request.can_read_body:
+                return error("Expected a configured model and no body", 400)
+            # Pi verifies the API before the first completion. Wake only an
+            # automatically displaced model, never a manually stopped worker.
+            switch = self.scheduler.switch
+            if name in self.draining:
+                return error("Chat is draining")
+            try:
+                async with switch.interactive(name):
+                    return web.Response(status=204)
+            except TimeoutError:
+                return error("Chat timed out waiting for a safe GPU handover")
         if request.path == AUDIO_CAPABILITIES:
             # Discovery must neither probe the default chat model nor claim the GPU.
             worker = self.workers.get(self.cfg.get("audio"))
@@ -208,17 +227,25 @@ class Manager:
         name = await self.select(request, body)
         if name is None or name not in self.workers:
             return error("Unknown or missing model", 400)
+        if request.path in CHAT:
+            if name in self.draining:
+                return error(f"{name} is draining")
+            try:
+                async with self.scheduler.switch.interactive(name):
+                    if name in self.draining or name in self.blocked:
+                        return error(f"{name} is draining or changing state")
+                    label = request.get("aimgr_app", "other")
+                    if request.headers.get("X-Aimgr-Client") == "pi":
+                        label = "pi"
+                    with self.scheduler.usage.request(name, label, "gpu"):
+                        return await self.forward(request, name, body)
+            except TimeoutError:
+                return error("Chat timed out waiting for a safe GPU handover")
         if request.method == "POST" and (
             name in self.draining
             or (name in self.blocked and name not in self.scheduler.releasing)
         ):
             return error(f"{name} is draining or changing state")
-        if request.path in CHAT:
-            label = request.get("aimgr_app", "other")
-            if request.headers.get("X-Aimgr-Client") == "pi":
-                label = "pi"
-            with self.scheduler.usage.request(name, label, "gpu"):
-                return await self.forward(request, name, body)
         if name in self.scheduler.lanes:
             try:
                 async with self.scheduler.admit(name, request) as payload:
@@ -254,9 +281,12 @@ class Manager:
             url = self.url(name) + request.raw_path
             outgoing = headers(request.headers)
             if request.path.startswith(PREFIX) and request.path.endswith("/batch"):
-                outgoing = [(k,v) for k,v in outgoing if k.lower() not in
-                            {"content-length","content-type"}]
-                outgoing.append(("Content-Type","application/octet-stream"))
+                outgoing = [
+                    (k, v)
+                    for k, v in outgoing
+                    if k.lower() not in {"content-length", "content-type"}
+                ]
+                outgoing.append(("Content-Type", "application/octet-stream"))
             async with self.http.request(
                 request.method,
                 url,
@@ -266,12 +296,12 @@ class Manager:
             ) as upstream:
                 code = upstream.status
                 if request.path.startswith(PREFIX) and code == 200:
-                    for k in ("frames","inference_ms","oom_reductions"):
-                        value=upstream.headers.get("X-Vision-"+k.replace("_","-"))
-                        if value is not None and value.isdigit() and len(value)<12:
-                            stats["last_"+k]=int(value)
-                            if k=="frames":
-                                stats["frames"]=stats.get("frames",0)+int(value)
+                    for k in ("frames", "inference_ms", "oom_reductions"):
+                        value = upstream.headers.get("X-Vision-" + k.replace("_", "-"))
+                        if value is not None and value.isdigit() and len(value) < 12:
+                            stats["last_" + k] = int(value)
+                            if k == "frames":
+                                stats["frames"] = stats.get("frames", 0) + int(value)
                 if upstream.status >= 400 and writing:
                     stats["errors"] += 1
                 response = web.StreamResponse(
@@ -331,7 +361,11 @@ class Manager:
         return (await self.unit_info(name))["ActiveState"]
 
     async def exclusive_owner(self, target):
-        for n, w in self.workers.items():
+        # Check auxiliary GPU leases before disturbing a resident chat.
+        # A pinned vision worker can prevent exclusive use even after Qwen stops.
+        for n, w in sorted(
+            self.workers.items(), key=lambda item: item[1]["kind"] == "chat"
+        ):
             if n == target:
                 continue
             unit = w.get("gpu_unit", w["unit"])
@@ -451,6 +485,7 @@ class Manager:
                 "report": {
                     "uptime_seconds": int(time.monotonic() - self.started),
                     "applications": self.scheduler.usage.report(names),
+                    "handover": self.scheduler.switch.state(),
                 },
             }
         if action == "metrics":
@@ -459,6 +494,7 @@ class Manager:
                 "report": {
                     "gpu": gpu_stats(self.cfg),
                     "buffered_bytes": self.scheduler.buffered,
+                    "handover": self.scheduler.switch.state(),
                     "usage": self.scheduler.usage.report(names),
                     "uptime_seconds": int(time.monotonic() - self.started),
                     "transition": dict(self.transition),
@@ -490,6 +526,13 @@ class Manager:
                 )
             if action == "legacy" and req["operation"] == "status":
                 return await execute(req)
+        switch = self.scheduler.switch
+        if (
+            not automatic
+            and switch.lock.locked()
+            and self.workers[name]["kind"] in ("chat", "transcription")
+        ):
+            return {"code": 75, "error": "GPU handover in progress"}
         if action == "drain":
             self.draining.add(name)
             return {
@@ -564,6 +607,11 @@ class Manager:
             )
             if not result["code"] and (starting or op in ("stop", "unload")):
                 self.scheduler.changed(name, result.get("report") or {}, automatic)
+                if not automatic and self.workers[name]["kind"] == "chat":
+                    if starting:
+                        switch.last_chat = time.monotonic()
+                    if switch.parked and (switch.parked == name or starting):
+                        switch.remember(None)
             if not result["code"] and op in ("stop", "unload"):
                 self.draining.discard(name)
             return result
@@ -635,14 +683,26 @@ class Manager:
         app.cleanup_ctx.append(self.resources)
         app.cleanup_ctx.append(self.telemetry.lifecycle)
         app.on_shutdown.append(self.telemetry.shutdown)
-        for path in READ | {AUDIO_CAPABILITIES, "/v1/telemetry", "/v1/telemetry/stream"}:
+        for path in READ | {
+            AUDIO_CAPABILITIES,
+            "/v1/telemetry",
+            "/v1/telemetry/stream",
+        }:
             app.router.add_get(path, self.proxy, allow_head=False)
         # Both capability checks and lease updates select the model by query string.
         app.router.add_get(SCHEDULING, self.proxy, allow_head=False)
         app.router.add_post(SCHEDULING, self.proxy)
-        app.router.add_get(PREFIX+"capabilities", self.proxy, allow_head=False)
-        for route in ("frames","release","clip/batch","ocr/batch","face/batch","paddle/batch"):
-            app.router.add_post(PREFIX+route,self.proxy)
+        app.router.add_post(RESUME, self.proxy)
+        app.router.add_get(PREFIX + "capabilities", self.proxy, allow_head=False)
+        for route in (
+            "frames",
+            "release",
+            "clip/batch",
+            "ocr/batch",
+            "face/batch",
+            "paddle/batch",
+        ):
+            app.router.add_post(PREFIX + route, self.proxy)
         for path in (
             CHAT
             | LEGACY

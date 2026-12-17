@@ -4,9 +4,11 @@ import asyncio
 import json
 import logging
 import time
+from collections import Counter
 from contextlib import AsyncExitStack, asynccontextmanager
 from pathlib import Path
 
+from handover import Handover
 from telemetry.usage import Usage, budgets, read_peaks
 
 
@@ -50,16 +52,20 @@ class Scheduler:
         self.last = {}
         self.reason = {}
         self.waiting = {}
+        self.yields = Counter()
         self.releasing = set()
         self.tasks = set()
         self.retry_at = {}
+        self.switch = Handover(self)
         self.usage = Usage()
         self.peaks = {}
         self.peak_path = None
+        self.revisions = Counter()
 
     def restore(self, path):
         # XDG_RUNTIME_DIR survives a manager restart but not a reboot.
         self.path = path
+        self.switch.restore(path)
         self.peak_path = path.with_name("aimgr-vision-peaks.json")
         self.peaks = read_peaks(self.manager.workers, self.peak_path)
         if path.exists():
@@ -109,6 +115,7 @@ class Scheduler:
         if name not in self.lanes:
             return
         self.retry_at[name] = time.monotonic() + self.policy["promotion_retry_seconds"]
+        self.revisions[name] += 1
         if report.get("started"):
             self.start_times[name] = time.monotonic()
         if automatic and report.get("started") and report.get("InvocationID"):
@@ -129,6 +136,7 @@ class Scheduler:
         return {
             "clients": {k: dict(v) for k, v in self.clients[name].items()},
             "waiting_for": self.waiting.get(name),
+            "chat_yields": self.yields[name],
         }
 
     def status(self, name):
@@ -152,8 +160,11 @@ class Scheduler:
             result["idle_remaining_seconds"] = max(
                 0,
                 round(
-                    max(self.last[name]+self.manager.workers[name]["idle_seconds"],
-                        self.bulk_until.get(name,0))-time.monotonic()
+                    max(
+                        self.last[name] + self.manager.workers[name]["idle_seconds"],
+                        self.bulk_until.get(name, 0),
+                    )
+                    - time.monotonic()
                 ),
             )
         return result
@@ -226,7 +237,8 @@ class Scheduler:
             not lease
             or m.workers[name].get("cpu_only")
             or lease["device"] != "cpu"
-            or self.chat_busy()
+            or self.switch.busy()
+            or self.switch.parked
             or self.gpu.locked()
         ):
             return
@@ -249,7 +261,8 @@ class Scheduler:
             self.leases.get(name) is not lease
             or name in m.transition
             or name in m.draining
-            or self.chat_busy()
+            or self.switch.busy()
+            or self.switch.parked
             or m.metrics[name]["active"]
             or m.metrics[name]["queued"]
         ):
@@ -270,11 +283,9 @@ class Scheduler:
         if hasattr(self.manager, "frames"):
             self.manager.frames.expire()
         for n in list(self.leases):
-            if (
-                time.monotonic() - self.last[n]
-                >= self.manager.workers[n]["idle_seconds"]
-                and time.monotonic() >= self.bulk_until.get(n, 0)
-            ):
+            if time.monotonic() - self.last[n] >= self.manager.workers[n][
+                "idle_seconds"
+            ] and time.monotonic() >= self.bulk_until.get(n, 0):
                 await self.release(n)
             elif (
                 time.monotonic() >= self.retry_at.get(n, float("inf"))
@@ -283,6 +294,7 @@ class Scheduler:
                 > 30
             ):
                 await self.promote(n)
+        await self.switch.idle()
 
     async def reaper(self, stop):
         while not stop.is_set():
@@ -311,6 +323,14 @@ class Scheduler:
         while True:
             if name in m.draining or (name in m.blocked and name not in self.releasing):
                 raise Deferred(f"{name} is draining")
+            if worker["kind"] == "transcription" and (
+                self.switch.busy() or self.switch.lock.locked()
+            ):
+                if self.waiting.get(name) != "Waiting for interactive chat":
+                    self.yields[name] += 1
+                self.waiting[name] = "Waiting for interactive chat"
+                await asyncio.sleep(0.1)
+                continue
             if name in m.transition:
                 await asyncio.sleep(0.15)
                 continue
@@ -322,21 +342,31 @@ class Scheduler:
                 return info["device"]
             if state in ("offline", "failed"):
                 if started:
-                    raise Deferred(
-                        f"{name} failed to start. Check aimgr status {name}"
-                    )
+                    raise Deferred(f"{name} failed to start. Check aimgr status {name}")
                 if worker["kind"] == "transcription":
                     # Do not repeatedly take the chat transition lock while Pi owns the card.
                     owner = await m.exclusive_owner(name)
                     if owner:
                         if owner in self.leases:
                             await self.background(self.release(owner))
+                        elif m.workers[owner]["kind"] == "chat":
+                            await self.background(self.switch.borrow(owner))
                         self.waiting[name] = f"Waiting for {owner} to release the GPU"
                         await asyncio.sleep(1)
                         continue
                 result = await self.background(
                     m.manage(
-                        {"target": name, "action": "start", "if_free": True},
+                        {
+                            "target": name,
+                            "action": "start",
+                            "if_free": True,
+                            **(
+                                {"device": "cpu"}
+                                if worker["kind"] == "vision"
+                                and (self.switch.parked or self.switch.busy())
+                                else {}
+                            ),
+                        },
                         automatic=True,
                     )
                 )
@@ -357,12 +387,20 @@ class Scheduler:
         # inference. Bound preference so a stream of queries cannot starve indexing.
         start = time.monotonic()
         if not bulk:
-            self.foreground[lock] = self.foreground.get(lock,0) + 1
+            self.foreground[lock] = self.foreground.get(lock, 0) + 1
         try:
             while True:
-                if not bulk or time.monotonic()-start >= 2 or not self.foreground.get(lock):
+                if (
+                    not bulk
+                    or time.monotonic() - start >= 2
+                    or not self.foreground.get(lock)
+                ):
                     await lock.acquire()
-                    if not bulk or time.monotonic()-start >= 2 or not self.foreground.get(lock):
+                    if (
+                        not bulk
+                        or time.monotonic() - start >= 2
+                        or not self.foreground.get(lock)
+                    ):
                         break
                     lock.release()
                 await asyncio.sleep(0.01)
@@ -385,17 +423,21 @@ class Scheduler:
         elif request.path == "/transcribe_batch":
             limit = 48 * 2**20
         else:
-            limit = 128 * 2**20 if request.path == "/transcribe_segments" else 64 * 2**20
+            limit = (
+                128 * 2**20 if request.path == "/transcribe_segments" else 64 * 2**20
+            )
         size = request.content_length
         if size is not None and size > limit:
             raise Deferred("Input too large", 413)
         reserve = size if size is not None else limit
-        batch = request.path.startswith("/v1/vision/") and request.path.endswith("/batch")
+        batch = request.path.startswith("/v1/vision/") and request.path.endswith(
+            "/batch"
+        )
         bulk = request.headers.get("X-Aimgr-Profile") == "bulk"
         if batch:
-            reserve,limit = limit,64000
-            if size is not None and size>limit:
-                raise Deferred("Batch metadata too large",413)
+            reserve, limit = limit, 64000
+            if size is not None and size > limit:
+                raise Deferred("Batch metadata too large", 413)
         if (
             stats["queued"] >= self.policy["max_pending"]
             or self.buffered + reserve > self.policy["buffer_mib"] * 2**20
@@ -407,7 +449,9 @@ class Scheduler:
         label = request.headers.get("X-Aimgr-Client")
         if label not in {"diarise", "tgbackman", "iris"}:
             label = "other"
-        client = self.clients[name].setdefault(label, {"active": 0, "queued": 0, "requests": 0})
+        client = self.clients[name].setdefault(
+            label, {"active": 0, "queued": 0, "requests": 0}
+        )
         client["queued"] += 1
         self.buffered += reserve
         stats["queued"] += 1
@@ -426,17 +470,42 @@ class Scheduler:
                             raise Deferred("Empty input", 400)
                         if batch:
                             body = m.frames.resolve(body)
-                        await stack.enter_async_context(self.slot(self.lanes[name],bulk))
+                        await stack.enter_async_context(
+                            self.slot(self.lanes[name], bulk)
+                        )
                         stack.callback(self.waiting.pop, name, None)
-                        device = await self.ready(name)
-                        if device == "gpu":
+                        while True:
+                            device = await self.ready(name)
+                            if device != "gpu":
+                                break
+                            revision = self.revisions[name]
                             self.waiting[name] = "Waiting for GPU slot"
-                            await stack.enter_async_context(self.slot(self.gpu,bulk))
-                            while self.chat_busy():
-                                self.waiting[name] = "Waiting for chat to finish"
-                                if name in m.draining:
-                                    raise Deferred(f"{name} is draining")
-                                await asyncio.sleep(0.1)
+                            async with AsyncExitStack() as slot:
+                                await slot.enter_async_context(
+                                    self.slot(self.gpu, bulk)
+                                )
+                                while self.switch.busy() or self.switch.lock.locked():
+                                    if (
+                                        self.waiting.get(name)
+                                        != "Waiting for chat to finish"
+                                    ):
+                                        self.yields[name] += 1
+                                    self.waiting[name] = "Waiting for chat to finish"
+                                    if name in m.draining:
+                                        raise Deferred(f"{name} is draining")
+                                    await asyncio.sleep(0.1)
+                                # A queued job may have yielded its worker for chat.
+                                if (
+                                    revision != self.revisions[name]
+                                    or name in m.transition
+                                ):
+                                    continue
+                                self.switch.running_gpu = name
+                                stack.push_async_exit(slot.pop_all())
+                                stack.callback(
+                                    setattr, self.switch, "running_gpu", None
+                                )
+                                break
                 except TimeoutError as exc:
                     stats["timeouts"] += 1
                     raise Deferred(
@@ -450,8 +519,8 @@ class Scheduler:
                 client["active"] += 1
                 client["requests"] += 1
                 pending = False
-                if bulk and m.workers[name]["kind"]=="vision":
-                    self.bulk_until[name] = time.monotonic()+240
+                if bulk and m.workers[name]["kind"] == "vision":
+                    self.bulk_until[name] = time.monotonic() + 240
                 stats["last_wait_ms"] = round((time.monotonic() - start) * 1000)
                 with self.usage.request(name, label, device):
                     yield body

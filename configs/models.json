@@ -20,6 +20,7 @@
   },
   "scheduler": {
     "queue_seconds": 120,
+    "chat_idle_seconds": 30,
     "max_pending": 8,
     "buffer_mib": 128,
     "promotion_retry_seconds": 30

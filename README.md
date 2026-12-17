@@ -111,6 +111,31 @@ readiness. Install the matching transcription-server with its batch API before
 submitting Telegram batches. The manager owns the Whisper service unit and
 enforces its 24 GiB RAM limit and zero swap allowance.
 
+## GPU sharing and handover
+
+Whisper needs exclusive access. After 30 seconds without a chat request,
+aimgr can borrow the GPU from an idle Qwen worker. It checks the service
+invocation, the engine queue and the worker's admission controls before
+graceful shutdown. A busy engine can refuse. Qwen3.8 flushes its buffered
+snapshot updates during shutdown. Qwen4 retains published disk checkpoints.
+Both lose resident GPU and RAM state, so a restored chat can require prefill.
+
+Pi calls `POST /v1/chat/resume?model=MODEL_ID` with no body before checking
+readiness. A prompt waits for the active GPU batch to finish and takes
+priority over queued work. Only the chat temporarily displaced by aimgr is
+automatically restarted. Manually stopped models stay stopped. Health and
+telemetry checks never trigger a restore. Without a new prompt, aimgr returns
+the GPU when its automatic Whisper worker expires after 60 idle seconds.
+The name of the displaced worker survives a manager restart in
+`$XDG_RUNTIME_DIR/aimgr-return-worker`.
+
+A background request yields between audio windows or image batches. The
+gateway retains queued input in bounded RAM and checks placement again after
+a handover. CPU work can continue. A 120-second wait can return HTTP 503.
+The application owns durable checkpoints and retries unfinished work.
+The manager never replays completed requests or stores their input on disk.
+`chat_yields` counts waits for chat availability per background worker.
+
 The manager uses AMD KFD memory samples to raise a vision worker's admission
 budget to its measured peak plus 12.5% when that exceeds the configured
 minimum. The global 3 GiB reserve still applies. The worker's own allocator

@@ -149,6 +149,9 @@ def run(req, cfg):
                 return auxiliary(worker, action)
             if action in ("stop", "unload"):
                 if owner == target:
+                    expected = req.get("expected_invocation")
+                    if expected and (states[target].service or {}).get("InvocationID") != expected:
+                        raise RuntimeError("Chat invocation changed before automatic handover")
                     adapters[target].stop(runtime, states[target])
                 print(json.dumps({"target": target, "stopped": owner == target}))
             elif action == "flush" and target == owner == legacy:

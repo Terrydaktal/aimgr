@@ -177,6 +177,7 @@ class Hub:
             "hardware": self.latest("hardware"),
             "history_active": self.history_active,
             "usage": mgr.scheduler.usage.report(names),
+            "handover": mgr.scheduler.switch.state(),
             "subscribers": len(self.listeners),
             "workers": {
                 n: {**mgr.metrics[n], **mgr.scheduler.breakdown(n)} for n in names
