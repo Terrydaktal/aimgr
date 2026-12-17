@@ -7,6 +7,8 @@ import time
 from contextlib import AsyncExitStack, asynccontextmanager
 from pathlib import Path
 
+from telemetry.usage import Usage
+
 
 class Deferred(Exception):
     def __init__(self, message, status=503):
@@ -51,6 +53,7 @@ class Scheduler:
         self.releasing = set()
         self.tasks = set()
         self.retry_at = {}
+        self.usage = Usage()
 
     def restore(self, path):
         # XDG_RUNTIME_DIR survives a manager restart but not a reboot.
@@ -65,6 +68,9 @@ class Scheduler:
                         time.monotonic() + self.policy["promotion_retry_seconds"]
                     )
                     self.last[name] = time.monotonic()
+
+    def observe(self, sample, vram):
+        self.usage.sample(sample, vram)
 
     def save(self):
         if self.path:
@@ -108,6 +114,8 @@ class Scheduler:
             **self.breakdown(name),
             "reason": self.waiting.get(name) or self.reason.get(name),
         }
+        if time.monotonic() - self.usage.observed < 2.5:
+            result["resident_gpu_bytes"] = self.usage.vram.get(name)
         if name in self.leases and not stats["queued"] and not stats["active"]:
             result["idle_remaining_seconds"] = max(
                 0,
@@ -413,7 +421,8 @@ class Scheduler:
                 if bulk and m.workers[name]["kind"]=="vision":
                     self.bulk_until[name] = time.monotonic()+240
                 stats["last_wait_ms"] = round((time.monotonic() - start) * 1000)
-                yield body
+                with self.usage.request(name, label, device):
+                    yield body
         finally:
             self.buffered -= reserve
             if pending:

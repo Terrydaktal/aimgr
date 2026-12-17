@@ -14,6 +14,7 @@ HELP = """NAME
 
 SYNOPSIS
     aimgr [overview | status | health | metrics | telemetry] [WORKER]
+    aimgr usage [WORKER]
     aimgr current
     aimgr start|load WORKER [--if-free] [--device auto|gpu|cpu]
     aimgr stop|unload|drain|resume WORKER
@@ -31,6 +32,8 @@ DESCRIPTION
     The default overview lists workers and GPU usage. Status and health show
     worker details. Metrics reports request counters. Telemetry reports sensors
     and inference activity. Current identifies the selected chat backend.
+    Usage reports application requests, CPU worker time, GPU slot time,
+    estimated GPU busy time and sampled worker VRAM since manager startup.
 
 OPTIONS
     --if-free           Only start a chat worker if the GPU is available.

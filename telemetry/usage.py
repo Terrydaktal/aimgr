@@ -1,0 +1,121 @@
+"""Attribute work to bounded client labels using the existing AMD sensor samples."""
+
+import os
+import time
+from collections import Counter
+from contextlib import contextmanager
+from pathlib import Path
+
+MIB = 1024**2
+
+
+def resident(workers, clients, proc=Path("/proc")):
+    """Use service cgroups for auxiliary workers and the container process for chat."""
+    units = {w.get("gpu_unit", w.get("unit")): n for n, w in workers.items()}
+    adapters = {w["adapter"]: n for n, w in workers.items()}
+    result = Counter()
+    for client in clients or ():
+        value = client.get("vram_bytes")
+        if type(value) is not int or value <= 0:
+            continue
+        path = proc / str(client["pid"])
+        try:
+            group = (path / "cgroup").read_text().strip().split("/")[-1]
+            name = units.get(group)
+            if not name and group == "container":
+                comm = (path / "comm").read_text().strip().lower()
+                if comm == "radiance":
+                    name = adapters.get("systemd-fleet")
+                elif comm.startswith("vllm"):
+                    name = adapters.get("radiance-legacy")
+        except (OSError, UnicodeError):
+            continue
+        if name:
+            result[name] += value
+    return dict(result)
+
+
+class Usage:
+    def __init__(self):
+        self.active = Counter()
+        self.rows = {}
+        self.vram = {}
+        self.observed = 0
+        self.stamp = time.monotonic()
+        self.busy = None
+        self.sampled = 0
+
+    def advance(self):
+        now = time.monotonic()
+        dt = now - self.stamp
+        self.stamp = now
+        total = self.active.total()
+        if not total:
+            return
+        for key, count in self.active.items():
+            row = self.rows[key]
+            part = dt * count / total
+            row["gpu_slot_seconds"] += part
+            if self.busy is not None and now - self.sampled < 2.5:
+                row["estimated_gpu_busy_seconds"] += part * self.busy / 100
+                row["sampled_seconds"] += part
+            if now - self.observed < 2.5 and key[0] in self.vram:
+                row["peak_worker_vram_bytes"] = max(
+                    row.get("peak_worker_vram_bytes", 0), self.vram[key[0]]
+                )
+
+    def sample(self, hardware, vram):
+        self.advance()
+        self.busy = (hardware or {}).get("utilization_percent")
+        self.sampled = time.monotonic()
+        if vram is not None:
+            self.vram = vram
+            self.observed = self.sampled
+            for key in self.active:
+                if key[0] in vram:
+                    row = self.rows[key]
+                    row["peak_worker_vram_bytes"] = max(
+                        row.get("peak_worker_vram_bytes", 0), vram[key[0]]
+                    )
+
+    @contextmanager
+    def request(self, name, label, device):
+        key = (name, label)
+        row = self.rows.setdefault(
+            key,
+            {
+                "requests": 0,
+                "gpu_requests": 0,
+                "gpu_slot_seconds": 0.0,
+                "estimated_gpu_busy_seconds": 0.0,
+                "sampled_seconds": 0.0,
+                "cpu_request_seconds": 0.0,
+            },
+        )
+        row["requests"] += 1
+        start = time.monotonic()
+        if device == "gpu":
+            self.advance()
+            row["gpu_requests"] += 1
+            self.active[key] += 1
+        try:
+            yield
+        finally:
+            if device == "gpu":
+                self.advance()
+                self.active[key] -= 1
+                if not self.active[key]:
+                    del self.active[key]
+            else:
+                row["cpu_request_seconds"] += time.monotonic() - start
+
+    def report(self, names):
+        self.advance()
+        result = {}
+        for (worker, label), row in self.rows.items():
+            if worker in names:
+                result.setdefault(label, {})[worker] = {
+                    k: round(v, 6) if isinstance(v, float) else v
+                    for k, v in row.items()
+                }
+        return result

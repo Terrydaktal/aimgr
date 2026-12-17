@@ -12,6 +12,7 @@ from . import cache
 from .hardware import Sensors
 from .history import History
 from .inference import NativeStats
+from .usage import resident
 
 LOG = logging.getLogger(__name__)
 SCHEMA = "urn:aimgr:telemetry:v1"
@@ -114,6 +115,10 @@ class Hub:
                         full = start >= slow
                         sample, row = await asyncio.to_thread(reader.read, full)
                         self.publish("hardware", sample)
+                        vram = None
+                        if row and row.get("kfd_scan_complete"):
+                            vram = await asyncio.to_thread(resident,self.manager.workers,row.get("kfd_clients"))
+                        self.manager.scheduler.observe(sample,vram)
                         if full:
                             await asyncio.to_thread(history.append, row)
                             self.history_active = True
@@ -171,6 +176,7 @@ class Hub:
             "observed_at_ms": time.time_ns() // 1000000,
             "hardware": self.latest("hardware"),
             "history_active": self.history_active,
+            "usage": mgr.scheduler.usage.report(names),
             "subscribers": len(self.listeners),
             "workers": {
                 n: {**mgr.metrics[n], **mgr.scheduler.breakdown(n)} for n in names

@@ -34,6 +34,7 @@ def bundle():
         "telemetry/inference.py",
         "telemetry/requests.py",
         "scheduler.py",
+        "telemetry/usage.py",
         "control.py",
         "registry.py",
         "pyproject.toml",

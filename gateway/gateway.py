@@ -134,6 +134,14 @@ class Manager:
                 return None
             if not isinstance(payload, dict):
                 return None
+            if path in CHAT:
+                salt = payload.get("cache_salt")
+                if (
+                    payload.get("coherence_request_nonce")
+                    or isinstance(salt, str)
+                    and salt.startswith("qwen-chat-cache-v1:")
+                ):
+                    request["aimgr_app"] = "pi"
             model = payload.get("model")
             if not model and path in NATIVE:
                 return self.fleet
@@ -205,6 +213,12 @@ class Manager:
             or (name in self.blocked and name not in self.scheduler.releasing)
         ):
             return error(f"{name} is draining or changing state")
+        if request.path in CHAT:
+            label = request.get("aimgr_app", "other")
+            if request.headers.get("X-Aimgr-Client") == "pi":
+                label = "pi"
+            with self.scheduler.usage.request(name, label, "gpu"):
+                return await self.forward(request, name, body)
         if name in self.scheduler.lanes:
             try:
                 async with self.scheduler.admit(name, request) as payload:
@@ -431,12 +445,21 @@ class Manager:
             return {"code": 0, "report": rows}
         if action == "telemetry":
             return {"code": 0, "report": await self.telemetry.snapshot(names)}
+        if action == "usage":
+            return {
+                "code": 0,
+                "report": {
+                    "uptime_seconds": int(time.monotonic() - self.started),
+                    "applications": self.scheduler.usage.report(names),
+                },
+            }
         if action == "metrics":
             return {
                 "code": 0,
                 "report": {
                     "gpu": gpu_stats(self.cfg),
                     "buffered_bytes": self.scheduler.buffered,
+                    "usage": self.scheduler.usage.report(names),
                     "uptime_seconds": int(time.monotonic() - self.started),
                     "transition": dict(self.transition),
                     "draining": sorted(self.draining),

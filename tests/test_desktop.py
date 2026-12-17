@@ -38,6 +38,7 @@ def test_default_overview_on_shared_ssh(commands, tmp_path, capsys):
         "status",
         "health",
         "metrics",
+        "usage",
         "telemetry",
         "start",
         "load",

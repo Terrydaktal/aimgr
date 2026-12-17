@@ -43,6 +43,7 @@ aimgr tunnel status
 | `aimgr metrics`, `aimgr telemetry` | Read counters or current samples |
 | `aimgr start WORKER`, `aimgr stop WORKER` | Control a worker. The aliases are `load` and `unload` |
 | `aimgr drain WORKER`, `aimgr resume WORKER` | Close or reopen admission for new requests |
+| `aimgr usage [WORKER]` | Show application request counts, GPU time estimates and sampled worker memory since manager startup |
 | `aimgr flush qwen38` | Publish buffered Qwen3.8 snapshots |
 | `aimgr llm cache` | Open the local cache dashboard. Use `status`, `list`, `show CHAT`, `verify CHAT`, `watch` or `audit` |
 | `aimgr llm cache clear --model all` | Preview clearing all disk snapshots. Use `qwen4` or `qwen3.8` to select one model. Stop the selected workers before repeating with `--apply`. Pi history and model weights are preserved. |
@@ -110,6 +111,22 @@ readiness. Install the matching transcription-server with its batch API before
 submitting Telegram batches. The manager owns the Whisper service unit and
 enforces its 24 GiB RAM limit and zero swap allowance.
 
+## Resource accounting
+
+`aimgr usage` groups requests by application and worker. `aimgr usage whisper`
+limits the report to transcription. The same data appears in `aimgr metrics`
+and the telemetry snapshot. The counters reset when the manager restarts.
+
+- `gpu_slot_seconds` measures time spent serving GPU requests, split equally
+  among overlapping requests. Queue waits and cold background startup are excluded.
+- `estimated_gpu_busy_seconds` weights those intervals by sampled GPU utilisation.
+  `sampled_seconds` shows coverage. Short requests and unrelated GPU activity
+  can skew the estimate.
+- `peak_worker_vram_bytes` records the highest observed resident worker memory
+  during a request, including the shared model. It can be absent if no fresh
+  sample was available. Do not add shared peaks across applications.
+- `cpu_request_seconds` measures elapsed time for CPU workers.
+
 ## Bulk vision API
 
 GET `/v1/vision/capabilities` returns the protocol and model revision without
@@ -138,6 +155,8 @@ Run `aimgr telemetry` on the AI host for all workers or `aimgr telemetry qwen4` 
 The `workers` entries for audio and vision include `waiting_for` and per-client
 `queued`, `active` and `requests` counters. The advisory `X-Aimgr-Client` label
 accepts `diarise`, `tgbackman` and `iris`. Other values count as `other`.
+Chat requests carrying Pi request or cache identifiers are attributed to
+`pi`. Labels have no effect on scheduling.
 
 The stream shares one GPU reader across subscribers. It samples temperatures, fan and VRAM at 4 Hz while subscribed and 1 Hz when idle. Full diagnostic readings are recorded once per second in two rotating 32 MiB files under `~/.local/state/aimgr/gpu-hardware/`. Only the manager should own the history lock. The writer holds an exclusive lock to prevent multiple samplers from appending to the same history.
 

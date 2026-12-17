@@ -50,6 +50,7 @@ def parse_args(argv=None):
             "overview",
             "health",
             "metrics",
+            "usage",
             "telemetry",
             "start",
             "load",
