@@ -13,11 +13,11 @@ from adapters import TYPES
 from aiohttp import web
 from control import control_path
 from maintenance import event, open_log
-from telemetry.hub import Hub
-from telemetry.requests import counters, finish
 from registry import CONFIG, digest
 from scheduler import Deferred, Scheduler, gpu_stats
-from vision_cache import FrameCache, PREFIX
+from telemetry.hub import Hub
+from telemetry.requests import counters, finish
+from vision_cache import PREFIX, FrameCache
 
 HERE = Path(__file__).resolve().parent
 CHAT = {"/v1/chat/completions", "/v1/completions"}
@@ -251,6 +251,13 @@ class Manager:
                 allow_redirects=False,
             ) as upstream:
                 code = upstream.status
+                if request.path.startswith(PREFIX) and code == 200:
+                    for k in ("frames","inference_ms","oom_reductions"):
+                        value=upstream.headers.get("X-Vision-"+k.replace("_","-"))
+                        if value is not None and value.isdigit() and len(value)<12:
+                            stats["last_"+k]=int(value)
+                            if k=="frames":
+                                stats["frames"]=stats.get("frames",0)+int(value)
                 if upstream.status >= 400 and writing:
                     stats["errors"] += 1
                 response = web.StreamResponse(

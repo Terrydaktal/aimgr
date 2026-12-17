@@ -327,6 +327,8 @@ class Scheduler:
         batch = request.path.startswith("/v1/vision/") and request.path.endswith("/batch")
         if batch:
             reserve,limit = limit,64000
+            if size is not None and size>limit:
+                raise Deferred("Batch metadata too large",413)
         if (
             stats["queued"] >= self.policy["max_pending"]
             or self.buffered + reserve > self.policy["buffer_mib"] * 2**20
