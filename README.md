@@ -121,6 +121,7 @@ POST `/v1/vision/release` with the X-Frame-Lease header in a finally block.
 Leases expire after five idle minutes; HTTP 410 requires a fresh upload.
 The cache is RAM-only, limited to 128 MiB and 64 leases including uploads.
 
+Keep lease tokens private. Use X-Aimgr-Profile: bulk for background batches.
 Frames are counted separately from HTTP requests; see last_frames,
 last_inference_ms, last_oom_reductions and vision_cache in telemetry.
 

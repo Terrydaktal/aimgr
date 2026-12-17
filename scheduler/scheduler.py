@@ -38,6 +38,8 @@ class Scheduler:
             n: asyncio.Lock() for n, w in manager.workers.items() if "idle_seconds" in w
         }
         self.gpu = asyncio.Lock()
+        self.foreground = {}
+        self.bulk_until = {}
         self.buffered = 0
         self.clients = {name: {} for name in self.lanes}
         self.leases = {}
@@ -110,8 +112,8 @@ class Scheduler:
             result["idle_remaining_seconds"] = max(
                 0,
                 round(
-                    self.manager.workers[name]["idle_seconds"]
-                    - (time.monotonic() - self.last[name])
+                    max(self.last[name]+self.manager.workers[name]["idle_seconds"],
+                        self.bulk_until.get(name,0))-time.monotonic()
                 ),
             )
         return result
@@ -231,6 +233,7 @@ class Scheduler:
             if (
                 time.monotonic() - self.last[n]
                 >= self.manager.workers[n]["idle_seconds"]
+                and time.monotonic() >= self.bulk_until.get(n, 0)
             ):
                 await self.release(n)
             elif (
@@ -309,6 +312,29 @@ class Scheduler:
             await asyncio.sleep(0.25)
 
     @asynccontextmanager
+    async def slot(self, lock, bulk):
+        # Interactive requests may pass queued bulk jobs, never interrupt active
+        # inference. Bound preference so a stream of queries cannot starve indexing.
+        start = time.monotonic()
+        if not bulk:
+            self.foreground[lock] = self.foreground.get(lock,0) + 1
+        try:
+            while True:
+                if not bulk or time.monotonic()-start >= 2 or not self.foreground.get(lock):
+                    await lock.acquire()
+                    if not bulk or time.monotonic()-start >= 2 or not self.foreground.get(lock):
+                        break
+                    lock.release()
+                await asyncio.sleep(0.01)
+        finally:
+            if not bulk:
+                self.foreground[lock] -= 1
+        try:
+            yield
+        finally:
+            lock.release()
+
+    @asynccontextmanager
     async def admit(self, name, request):
         m = self.manager
         stats = m.metrics[name]
@@ -325,6 +351,7 @@ class Scheduler:
             raise Deferred("Input too large", 413)
         reserve = size if size is not None else limit
         batch = request.path.startswith("/v1/vision/") and request.path.endswith("/batch")
+        bulk = request.headers.get("X-Aimgr-Profile") == "bulk"
         if batch:
             reserve,limit = limit,64000
             if size is not None and size>limit:
@@ -359,12 +386,12 @@ class Scheduler:
                             raise Deferred("Empty input", 400)
                         if batch:
                             body = m.frames.resolve(body)
-                        await stack.enter_async_context(self.lanes[name])
+                        await stack.enter_async_context(self.slot(self.lanes[name],bulk))
                         stack.callback(self.waiting.pop, name, None)
                         device = await self.ready(name)
                         if device == "gpu":
                             self.waiting[name] = "Waiting for GPU slot"
-                            await stack.enter_async_context(self.gpu)
+                            await stack.enter_async_context(self.slot(self.gpu,bulk))
                             while self.chat_busy():
                                 self.waiting[name] = "Waiting for chat to finish"
                                 if name in m.draining:
@@ -383,6 +410,8 @@ class Scheduler:
                 client["active"] += 1
                 client["requests"] += 1
                 pending = False
+                if bulk and m.workers[name]["kind"]=="vision":
+                    self.bulk_until[name] = time.monotonic()+240
                 stats["last_wait_ms"] = round((time.monotonic() - start) * 1000)
                 yield body
         finally:
