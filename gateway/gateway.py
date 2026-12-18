@@ -30,6 +30,7 @@ from api_routes import (
     CHAT_HEALTH,
     CHAT_MODELS,
     MANAGER_HEALTH,
+    SCHEDULING,
     STREAM,
     TELEMETRY,
     WORKERS,
@@ -224,6 +225,17 @@ class Manager:
                 },
                 headers={"Cache-Control": "no-store"},
             )
+        if path == SCHEDULING:
+            # Control updates must not queue behind the response they control
+            # or count as inference and keep the GPU busy.
+            if len(request.query.getall("model", [])) > 1:
+                return error("Ambiguous scheduling model", 400)
+            name = await self.select(request, None)
+            if name not in self.workers:
+                return error("Unknown scheduling model", 400)
+            if request.method == "POST" and (name in self.draining or name in self.blocked):
+                return error(f"{name} is draining or changing state")
+            return await self.chat_scheduling(request, name)
         if path == WORKERS:
             status = await self.telemetry.worker_status()
             # Expose only public model identifiers and the filtered status fields.
@@ -277,6 +289,66 @@ class Manager:
                 )
                 return response
         return await self.dispatch(request, path, name, body)
+
+    async def chat_scheduling(self, request, name):
+        """Bridge small answer lease messages without admitting a generation."""
+        legacy = name == self.legacy
+        no_store = {"Cache-Control": "no-store"}
+        if legacy:
+            abi = self.cfg.get("contract", {}).get("data_abi")
+            if not isinstance(abi, str) or not re.fullmatch("[a-f0-9]{64}", abi):
+                return error("Missing scheduling release identity")
+            if request.method == "GET":
+                # The pinned legacy worker has a write-only control endpoint.
+                return web.json_response({
+                    "schema": "urn:qwen-r9700:chat-scheduling:v1",
+                    "max_priority": 2,
+                    "request_ownership": True,
+                    "tool_grace_seconds": 2,
+                }, headers=no_store)
+
+        payload = None
+        if request.method == "POST":
+            try:
+                raw = bytearray()
+                async for chunk in request.content.iter_chunked(1025):
+                    raw.extend(chunk)
+                    if len(raw) > 1024:
+                        return error("Scheduling update too large", 413)
+                payload = json.loads(raw)
+            except (ValueError, RecursionError):
+                return error("Invalid scheduling update", 400)
+            if not isinstance(payload, dict) or set(payload) != {
+                "chat_id", "client", "answer", "sequence", "priority", "active"
+            }:
+                return error("Invalid scheduling fields", 400)
+            if legacy:
+                payload["abi"] = abi
+
+        route = LEGACY["/v1/chat/priority"] if legacy else SCHEDULING
+        try:
+            async with self.http.request(
+                request.method, self.url(name) + route,
+                params=None if legacy else request.query,
+                json=payload, headers=headers(request.headers),
+                allow_redirects=False, timeout=aiohttp.ClientTimeout(total=6),
+            ) as reply:
+                if reply.status not in (200, 400, 409, 503):
+                    return error("Scheduling endpoint unavailable", reply.status if 400 <= reply.status < 600 else 502)
+                result = await reply.json(content_type=None)
+                if not isinstance(result, dict):
+                    raise ValueError("Invalid scheduling reply")
+                if legacy and reply.status == 409:
+                    # Native workers reserve 409 for competing answer owners.
+                    message = result.get("error")
+                    if message == "this chat has an active answer in another Pi window":
+                        return error(message, 409)
+                    if message in ("stale priority update", "expired answer lease"):
+                        return error(message, 400)
+                    return error("Worker rejected the scheduling lease")
+                return web.json_response(result, status=reply.status, headers=no_store)
+        except (aiohttp.ClientError, TimeoutError, ValueError, RecursionError):
+            return error(f"{name} scheduling unavailable")
 
     async def dispatch(self, request, path, name, body):
         if path in CHAT:

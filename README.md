@@ -239,7 +239,7 @@ OpenAI clients can continue to use `/v1/models`, `/v1/chat/completions` and
 | GET | `/v1/chat/models` | Read the serving model and context window |
 | GET | `/v1/chat/stats` | Read chat engine statistics |
 | GET | `/v1/chat/sessions` | Inspect engine sessions |
-| GET, POST | `/v1/chat/scheduling` | Read or update scheduling state |
+| GET, POST | `/v1/chat/scheduling?model=<id>` | Discover scheduling features or update a single chat’s answer lease |
 | POST | `/v1/chat/resume` | Request the return of a displaced chat engine |
 | POST | `/v1/chat/completions` | Generate a chat response |
 | POST | `/v1/chat/text-completions` | Complete a text prompt |
@@ -249,7 +249,6 @@ OpenAI clients can continue to use `/v1/models`, `/v1/chat/completions` and
 | POST | `/v1/chat/warm-tool-grammar` | Prepare the tool grammar |
 | POST | `/v1/chat/tokenize` | Tokenize input |
 | POST | `/v1/chat/prepare-compaction` | Prepare a compaction request |
-| POST | `/v1/chat/priority` | Set chat priority |
 | GET | `/v1/transcription/capabilities` | Discover Whisper support without starting it |
 | POST | `/v1/transcription/raw` | Transcribe audio |
 | POST | `/v1/transcription/segments` | Return timestamped segments |
@@ -266,6 +265,20 @@ OpenAI clients can continue to use `/v1/models`, `/v1/chat/completions` and
 | POST | `/v1/images/ocr/recognize` | Read text with EasyOCR |
 | POST | `/v1/images/ocr/recognize/batch` | Read text in selected frames |
 | POST | `/v1/text/embed` | Embed a list of strings with MiniLM |
+
+### Scheduling
+
+Use `GET /v1/chat/scheduling?model=<id>` to discover the supported priorities, request
+ownership and tool grace period. A capability response describes the protocol. Check
+`/v1/chat/health` for worker readiness. POST to the same scheduling URL with the six
+fields `chat_id`, `client`, `answer`, `sequence`, `priority` and `active`. Increase the
+sequence number on each update. Send `active: false` when the answer finishes.
+HTTP 409 indicates that another window owns the answer. Scheduling traffic bypasses
+the inference queue and does not keep the GPU busy.
+
+aimgr supplies Qwen3.8's snapshot ABI and translates its errors. Qwen4 supports the
+lease format directly. Older Qwen3.8 clients can still POST their own ABI through
+`/v1/chat/priority` or `/qwen-radiance/priority`.
 
 ### Sharing images between workers
 

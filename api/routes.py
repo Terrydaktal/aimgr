@@ -21,6 +21,7 @@ LEGACY = {
     "/v1/chat/tokenize": "/tokenize",
     "/v1/chat/prepare-compaction": "/qwen/prepare-compaction",
     "/v1/chat/cache/check-reuse": "/qwen/check-cache-reuse",
+    # Older callers supply their own ABI. Keep that check on this route only.
     "/v1/chat/priority": "/qwen-radiance/priority",
 }
 READ = {

@@ -136,7 +136,7 @@ def test_installed_client_sources():
     home = Path.home()
     clients = {
         "iris": home / "Dev/iris/tools/media_indexer/coherence_client.py",
-        "pi": home / "repos/pi-client/integrations/pi/qwen-radiance-priority.mjs",
+        "pi": home / "repos/pi-client/integrations/pi/qwen-api.mjs",
         "diarise": home / "Dev/speech/diarise/server_client.py",
         "tgbackman": home / "Dev/tgbackman/src/tgbackman/voice_batch.py",
     }
