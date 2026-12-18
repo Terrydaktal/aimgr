@@ -35,7 +35,7 @@ Pi, Diarise, tgbackman, Iris
 Each **worker** is a separate service that loads a model and runs inference.
 For example, Radiance generates Qwen's responses. aimgr routes requests to
 these workers, checks available GPU memory and queues work when the device
-is busy. Supported vision workers can also run on the CPU.
+is busy. The image and text workers can also run on the CPU.
 
 The **`aimgr` command** shows which workers are loaded, what is waiting and
 how much GPU memory is in use. You can also use it to switch models, inspect
@@ -47,12 +47,11 @@ chat caches and see resource usage by application.
 
 With [aimgr deployed on the AI machine](#deployment) and the SSH host
 `ai` configured, run these commands from the root of this repository.
-For cache inspection, keep the [inference repository](https://github.com/Terrydaktal/vllm-coherence)
-beside aimgr or set `INFERENCE_ROOT` to its location.
+Cache inspection uses the snapshot readers in aimgr and the Qwen3.8 modules in the sibling `qwen3.8-r9700` repository. Set `QWEN38_ROOT` for a different location.
 
 ```sh
 mkdir -p ~/.local/bin
-ln -s "$PWD/gateway/desktop.py" ~/.local/bin/aimgr
+ln -s "$PWD/cli/desktop.py" ~/.local/bin/aimgr
 aimgr
 aimgr status qwen4
 aimgr llm cache list
@@ -63,6 +62,16 @@ aimgr tunnel status
 | --- | --- |
 | `aimgr` or `aimgr overview` | Display GPU use, worker names, queues and startup progress |
 | `aimgr status`, `aimgr health` | Read all worker details as JSON, optionally for one worker |
+| `aimgr doctor` | Verify SSH, tunnel, API, manager, service files, engine pins, worker installations and Pi profiles. An installed idle worker can be offline. |
+| `aimgr watch [WORKER]` | Refresh the overview and jobs every two seconds. Use `--once` or `--interval SECONDS`. |
+| `aimgr jobs`, `aimgr gpu` | Show active work, recent median-based time estimates, placement and memory budgets. |
+| `aimgr models`, `aimgr releases`, `aimgr storage` | Inspect model locations, revisions, service and environment selections, and allocated bytes by directory. |
+| `aimgr history [WORKER]` | Review retained activity, latency, throughput, loading times, failures and estimated GPU energy. |
+| `aimgr logs [WORKER] --limit 20` | Show the latest content-free service and inference events. |
+| `aimgr benchmark` | Time manager health requests on AI after one warmup. Add `clip`, `paddle`, `face` or `ocr` for Iris synthetic batches of 1, 4 and 8. These start workers on demand. |
+| `aimgr benchmark minilm` | Compare single queries and batches, including repeat lookups. |
+| `aimgr benchmark qwen4`, `aimgr benchmark qwen38` | Send synthetic prompts to a ready, idle chat engine. Compare time to first token, prefix reuse and decode timings. The probe can displace warm cache entries. |
+| `aimgr deploy [WORKER]`, `aimgr rollback [WORKER]` | Activate or restore a verified manager and Pi profile, or select one idle Python worker. |
 | `aimgr current` | Show the current chat backend |
 | `aimgr metrics`, `aimgr telemetry` | Read counters or current samples |
 | `aimgr start WORKER`, `aimgr stop WORKER` | Control a worker. The aliases are `load` and `unload` |
@@ -87,10 +96,10 @@ Model requests travel through the HTTP gateway.
 
 The desktop-only `tunnel` command controls the local user service. Stopping or
 restarting it interrupts clients sharing port 18000. The desktop-only `llm cache`
-command uses engine adapters from `inference/src/qwen_r9700_lab/` and local
+command uses engine adapters from `src/qwen_r9700_lab/` and local
 Pi session metadata. Both `aimgr llm cache --help` and the vLLM help work
 with aimgr alone. The alias `aimgr cache` accepts the same commands and options.
-Legacy launchers in inference delegate to this checkout. Set `AIMGR_ROOT`
+The Pi launchers delegate to this checkout. Set `AIMGR_ROOT`
 when those launchers use a different directory layout.
 `aimgr llm cache verify CHAT` explains disk compatibility and shows
 current prompt reuse when Pi or the worker can confirm it.
@@ -108,15 +117,30 @@ ID in the request and the other workers from the request path.
 | Client | Request | What the application manages |
 | --- | --- | --- |
 | Pi | `POST /v1/chat/completions` | Conversation history, tool execution and the chat interface |
-| Diarise | `POST /transcribe_segments` | Audio windows, overlap removal, resume checkpoints and SQLite |
-| tgbackman | `POST /transcribe_segments` or `POST /transcribe_batch` | Grouping, content hashes, chunk offsets and sidecar transactions |
-| Iris | `POST /v1/vision/{clip,face,paddle,ocr,minilm}` | Scanning, frame selection, rotations, search indexes and LanceDB |
+| Diarise | `POST /v1/transcription/segments` | Audio windows, overlap removal, resume checkpoints and SQLite |
+| tgbackman | `POST /v1/transcription/segments` or `POST /v1/transcription/batch` | Grouping, content hashes, chunk offsets and sidecar transactions |
+| Iris | Frame uploads, CLIP, face detection, OCR and text embeddings | Scanning, frame selection, rotations, search indexes and LanceDB |
 
 `GET /v1/transcription/capabilities` returns the configured transcription
-profile without loading a model. Use the worker status endpoint for live
+profile without loading a model. Use `GET /v1/manager/workers` for live
 readiness. Install the matching transcription-server with its batch API before
 submitting Telegram batches. The manager owns the Whisper service unit and
 enforces its 24 GiB RAM limit and zero swap allowance.
+
+### Batch transfers
+
+When the transcription capabilities include `"audio_packet": "ASR1"`,
+tgbackman can send the four bytes `ASR1`, a newline, one JSON header line
+and the original audio files concatenated in header order. Each item gives
+its SHA-256 and byte length. The server groups recordings by duration for
+inference and preserves the mapping to each recording and its timestamps.
+Older servers receive JSON with base64 audio.
+
+Iris requests `X-Aimgr-Vectors: f32-v1` for CLIP batches and MiniLM. The
+binary response contains a line with `F32V1`, a JSON metadata line with
+matrix dimensions and the packed float32 values. Other clients can keep
+using JSON. `aimgr history` records timing and cache statistics without
+saving prompts, audio, frames or embeddings.
 
 ## GPU sharing and handover
 
@@ -134,6 +158,9 @@ checks before submission. Only the chat temporarily displaced by aimgr is
 automatically restarted. Manually stopped models stay stopped. Health and
 telemetry checks never trigger a restore. Without a new prompt, aimgr returns
 the GPU when its automatic Whisper worker expires after 60 idle seconds.
+Repeated use can extend that to 120 seconds. If Whisper needs recycling
+between windows, a 20-second grace period lets the next window arrive
+without an extra chat reload. Interactive requests bypass this delay.
 The name of the displaced worker survives a manager restart in
 `$XDG_RUNTIME_DIR/aimgr-return-worker`.
 
@@ -144,18 +171,36 @@ The application owns durable checkpoints and retries unfinished work.
 The manager never replays completed requests or stores their input on disk.
 `chat_yields` counts waits for chat availability per background worker.
 
-The manager uses AMD KFD memory samples to raise a vision worker's admission
+The manager uses AMD KFD memory samples to raise a Python worker's admission
 budget to its measured peak plus 12.5% when that exceeds the configured
 minimum. The global 3 GiB reserve still applies. The worker's own allocator
-limit is unchanged. Measured peaks are retained for the same model until
-reboot in `$XDG_RUNTIME_DIR/aimgr-vision-peaks.json`. Use `aimgr status clip`
+limit is unchanged. When known, the scheduler chooses a peak by build, batch size,
+input side and precision. A new shape uses the conservative model peak.
+Measured peaks are retained for the same model until
+reboot in `$XDG_RUNTIME_DIR/aimgr-worker-peaks.json`. Use `aimgr status clip`
 to compare `measured_peak_bytes`, `effective_budget_mib` and live placement.
+
+Iris bulk CLIP requests can hint that face detection is next. The scheduler
+can start that worker under normal GPU admission checks. Workers serving a
+single request expire earlier. Frequently used workers can stay warm longer.
+Only idle, automatically started Python workers with the same systemd invocation
+can be recycled after three consecutive failed probes. Repeated failures pause
+automatic starts for up to five minutes. The next request retries startup.
 
 ## Resource accounting
 
 `aimgr usage` groups requests by application and worker. `aimgr usage whisper`
 limits the report to transcription. The same data appears in `aimgr metrics`
-and the telemetry snapshot. The counters reset when the manager restarts.
+and the telemetry snapshot. These live counters reset on restart.
+
+`aimgr history` reads `~/.local/state/aimgr/statistics.sqlite` on AI. The
+gateway writes bounded labels and numerical observations in batches. The
+default retention is 30 days (`retention.history_days`) and up to 100,000
+request observations. Daily usage totals survive the request cap. Timings
+are in milliseconds. While Qwen4 handles requests, aimgr samples its nonzero prefill and decode rates at two-second intervals. Short calls can fall between samples. Worker GPU watt-hours divide sampled socket power across
+simultaneous GPU requests by active time. They exclude periods without recent
+sensor readings and cannot separate unrelated GPU activity. Input content,
+paths, prompts, audio, images, lease keys and chat identifiers are excluded.
 
 - `gpu_slot_seconds` measures time spent serving GPU requests, split equally
   among overlapping requests. Queue waits and cold background startup are excluded.
@@ -167,19 +212,76 @@ and the telemetry snapshot. The counters reset when the manager restarts.
   sample was available. Do not add shared peaks across applications.
 - `cpu_request_seconds` measures elapsed time for CPU workers.
 
-## Bulk vision API
+## HTTP API
 
-GET `/v1/vision/capabilities` returns the protocol and model revision without
-starting workers. POST `/v1/vision/frames` with a JSON array of byte lengths,
-newline, then the concatenated images. Check the returned packet SHA-256.
-POST JSON with the opaque lease, unique zero-based indices and size to
-`/v1/vision/{clip,face,paddle,ocr}/batch`. Correlate every response by index.
-POST `/v1/vision/release` with the X-Frame-Lease header in a finally block.
-Leases expire after five idle minutes; HTTP 410 requires a fresh upload.
-The cache is RAM-only, limited to 128 MiB and 64 leases including uploads.
-Keep lease tokens private. Use X-Aimgr-Profile: bulk for background batches.
-Frames are counted separately from HTTP requests; see last_frames,
-last_inference_ms, last_oom_reductions and vision_cache in telemetry.
+Use `http://127.0.0.1:18000` on the AI host or through the desktop SSH tunnel.
+The [route table](gateway/api_routes.py) also accepts older client URLs and
+maps them to the same handlers without redirecting or resending uploads.
+Chat operations depend on the selected engine. Worker administration uses the CLI.
+
+Use `GET /v1/manager/health` to check the gateway even when no model is loaded.
+`GET /v1/manager/workers` returns a `workers` object keyed by worker name, with
+the configured model ID, kind, device and current state. An offline worker can
+show its configured device policy, such as `auto`. A failed probe returns
+`unreachable` for that worker. Neither request starts a model.
+
+For the serving LLM, use `GET /v1/chat/health` and `GET /v1/chat/models`.
+OpenAI clients can continue to use `/v1/models`, `/v1/chat/completions` and
+`/v1/completions`. The older `/health` and `/v1/health` still check the chat engine.
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| GET | `/v1/manager/health` | Check aimgr and its uptime |
+| GET | `/v1/manager/workers` | List models and check each worker’s state |
+| GET | `/v1/manager/telemetry` | Read hardware and worker counters. Add `?detail=workers` for lifecycle state |
+| GET | `/v1/manager/telemetry/stream` | Subscribe to telemetry updates |
+| GET | `/v1/chat/health` | Check the serving chat engine |
+| GET | `/v1/chat/models` | Read the serving model and context window |
+| GET | `/v1/chat/stats` | Read chat engine statistics |
+| GET | `/v1/chat/sessions` | Inspect engine sessions |
+| GET, POST | `/v1/chat/scheduling` | Read or update scheduling state |
+| POST | `/v1/chat/resume` | Request the return of a displaced chat engine |
+| POST | `/v1/chat/completions` | Generate a chat response |
+| POST | `/v1/chat/text-completions` | Complete a text prompt |
+| POST | `/v1/chat/cache/preview` | Estimate prompt reuse |
+| POST | `/v1/chat/cache/check-reuse` | Check cached context against a prompt |
+| POST | `/v1/chat/cache/prefetch-snapshot` | Prefetch a saved snapshot |
+| POST | `/v1/chat/warm-tool-grammar` | Prepare the tool grammar |
+| POST | `/v1/chat/tokenize` | Tokenize input |
+| POST | `/v1/chat/prepare-compaction` | Prepare a compaction request |
+| POST | `/v1/chat/priority` | Set chat priority |
+| GET | `/v1/transcription/capabilities` | Discover Whisper support without starting it |
+| POST | `/v1/transcription/raw` | Transcribe audio |
+| POST | `/v1/transcription/segments` | Return timestamped segments |
+| POST | `/v1/transcription/batch` | Transcribe multiple recordings |
+| GET | `/v1/images/capabilities` | Discover the frame protocol and model revision |
+| POST | `/v1/images/upload` | Upload images once for several workers |
+| POST | `/v1/images/release` | Release a frame lease |
+| POST | `/v1/images/clip/embed` | Embed an image with SigLIP2 |
+| POST | `/v1/images/clip/embed/batch` | Embed selected frames |
+| POST | `/v1/images/face/detect` | Find faces with Buffalo L. Add `?embeddings=1` for vectors |
+| POST | `/v1/images/face/detect/batch` | Process faces in selected frames |
+| POST | `/v1/images/ocr/detect` | Detect text with PaddleOCR |
+| POST | `/v1/images/ocr/detect/batch` | Detect text in selected frames |
+| POST | `/v1/images/ocr/recognize` | Read text with EasyOCR |
+| POST | `/v1/images/ocr/recognize/batch` | Read text in selected frames |
+| POST | `/v1/text/embed` | Embed a list of strings with MiniLM |
+
+### Sharing images between workers
+
+1. Check `GET /v1/images/capabilities`. This leaves the workers unloaded.
+2. Send a JSON array of byte lengths, a newline and the concatenated images to
+   `POST /v1/images/upload`. Check the returned packet SHA-256.
+3. Send JSON with the opaque lease, unique zero-based indices and batch size
+   to the relevant image batch endpoints. Match results by index.
+4. In a `finally` block, call `POST /v1/images/release` with the lease in
+   the `X-Frame-Lease` header.
+
+Leases expire after five idle minutes. Upload again after HTTP 410.
+The RAM cache holds up to 128 MiB and 64 leases including uploads.
+Keep lease tokens private. Use `X-Aimgr-Profile: bulk` for background batches.
+Telemetry reports frame counts separately from requests in `last_frames`,
+alongside `last_inference_ms`, `last_oom_reductions` and `frame_cache`.
 
 ## Telemetry
 
@@ -187,11 +289,11 @@ Run `aimgr telemetry` on the AI host for all workers or `aimgr telemetry qwen4` 
 
 | Request | Result |
 | --- | --- |
-| `GET /v1/telemetry` | Current hardware, history status, gateway counters per worker, pending transitions, available Qwen4 performance counters and Qwen3.8 cache coverage count |
-| `GET /v1/telemetry?detail=workers` | On-demand snapshot with device and lifecycle state per worker. Legacy standalone diary processes are reported only while holding the ROCm device. |
-| `GET /v1/telemetry/stream` | Newline-delimited JSON with schema `urn:aimgr:telemetry:v1`. Apply each present hardware or cache field, retain omitted fields and expire fields set to null. |
+| `GET /v1/manager/telemetry` | Current hardware, history status, gateway counters per worker, pending transitions, available Qwen4 performance counters and Qwen3.8 cache coverage count |
+| `GET /v1/manager/telemetry?detail=workers` | On-demand snapshot with device and lifecycle state per worker. Legacy standalone diary processes are reported only while holding the ROCm device. |
+| `GET /v1/manager/telemetry/stream` | Newline-delimited JSON with schema `urn:aimgr:telemetry:v1`. Apply each present hardware or cache field, retain omitted fields and expire fields set to null. |
 
-The `workers` entries for audio and vision include `waiting_for` and per-client
+The `workers` entries for audio, image and text inference include `waiting_for` and per-client
 `queued`, `active` and `requests` counters. The advisory `X-Aimgr-Client` label
 accepts `diarise`, `tgbackman` and `iris`. Other values count as `other`.
 Chat requests carrying Pi request or cache identifiers are attributed to
@@ -201,7 +303,7 @@ The stream shares one GPU reader across subscribers. It samples temperatures, fa
 
 The cache probe runs on demand for subscribers. The stream can include chat identifiers for cache attribution. Keep it on the trusted side of any guest relay. The summary excludes per-chat data. Neither endpoint records prompts, answers or media. Worker request counters cover forwarded POSTs and reset with the manager. First byte measures the first HTTP body chunk. Pi calculates token and tool timing locally. Native session-specific reads still use the gateway's worker routes.
 
-The manager owns the hardware sampler and its tests. The inference repository owns the engine-specific cache probe. Deployment copies both into the hashed release. Stable protocol identifiers in historical GPU records and client profiles are preserved for compatibility.
+The manager owns the hardware sampler and its tests. The cache probe lives in `src/qwen_r9700_lab/`. Deployment copies both into the hashed release. Stable protocol identifiers in historical GPU records and client profiles are preserved for compatibility.
 
 ## Source layout
 
@@ -209,19 +311,29 @@ The manager owns the hardware sampler and its tests. The inference repository ow
 ~/Dev/
 ├── aimgr/
 │   ├── configs/       models.json and profiles.json
-│   ├── gateway/       HTTP gateway, host control client and desktop CLI
-│   ├── llm_cache/     desktop cache commands, dashboard, session metadata and indexes
+│   ├── api/           routes, compatibility checks and client contracts
+│   ├── cli/           desktop and host commands, displays and watch loop
+│   ├── diagnostics/   installation, model and service checks
+│   ├── gateway/       HTTP forwarding and RAM-only frame leases
+│   ├── storage/llm_cache/  cache CLI, session metadata and indexes
 │   ├── workers/       adapters, chat handover, host locks and service lifecycle
 │   ├── scheduler/     queue, GPU admission and memory limits
 │   ├── telemetry/     hardware, cache, inference, request counters, events and retention
-│   ├── deployment/    systemd user services and tunnel
+│   ├── deployment/    release coordination, rollback and systemd templates
 │   ├── tests/         CPU-only integration and policy checks
 │   ├── registry.py    compile the model registry and export client pins
 │   └── deploy.py      package, check and install an allowlisted release
-└── inference/         engine sources, worker implementations and measurements
+├── qwen3.8-r9700/    Qwen3.8 engine, block snapshots and KFD diagnostics
+├── qwen4-r9700/      Native engine, chat snapshots and GPU build checks
+├── image-inference/  SigLIP, Buffalo, PaddleOCR and EasyOCR
+└── text-inference/   MiniLM text embeddings
 ```
 
-The deployer packages the grouped source files as regular files in a standalone release. Set `INFERENCE_ROOT` if the engine repository is elsewhere. Deployment requires an engine checkout with the current chat release manifest, worker sources and vision lockfile.
+Pi can live alongside these checkouts or in `~/repos/pi-client`. Its launcher code is in `launchers/radiance/`. Whisper remains in `transcription-server`.
+
+Run `python3 tools/link_workspace.py` from aimgr to connect a new Pi checkout to both engines and the host helpers. The manager's source deployer reads each worker from its own repository. You can override the default sibling directories with `IMAGE_INFERENCE_ROOT`, `TEXT_INFERENCE_ROOT`, `QWEN38_ROOT`, `QWEN4_ROOT` and `COHERENCE_PI_CLIENT_ROOT`.
+
+For the historical integration suite only, use `python3 tools/link_workspace.py --legacy`. This creates the combined `inference/` view. Existing lab installations retain that view. See [verification](verification/README.md).
 
 ### How a request reaches a worker
 
@@ -231,13 +343,29 @@ queues background work and `scheduler/resources.py` checks device capacity.
 controls systemd units and `workers/chat_backend.py` coordinates chat model
 switches. `telemetry/maintenance.py` records events and manages release retention.
 
-### Boundaries with inference
+### Component ownership
 
-| Component in aimgr | Responsibility | What stays in inference |
-| --- | --- | --- |
-| `llm_cache/` | Parse commands, match desktop and guest sessions, render the dashboard and coordinate maintenance | Read and validate Radiance stores, account for physical objects, execute snapshot operations and audit engine memory |
-| `workers/host_control.py` | Inspect services and containers, read host resources, lock the GPU and record detached operations | Check pinned engine identities, warm up Radiance, gate admission and flush snapshot tails before shutdown |
-| `telemetry/pi_client.py` | Consume the manager stream and publish Pi sensor and cache files | The Pi launcher supplies its authenticated SSH tunnel. The Radiance probe decodes scheduler and cache state. |
+The manager owns snapshot inspection, compatibility checks, maintenance, release selection, rollback and GPU telemetry. The modules are in `storage/llm_cache/`, `llm/shared/`, `src/qwen_r9700_lab/` and `telemetry/`. Each Qwen engine owns its snapshot writer and restore path, native kernels and diagnostic captures. The Qwen4 build driver validates the patch series and compiled artifacts before aimgr verifies and selects the runtime and service pair.
+
+Each image and text worker has its own process, idle timer, service release,
+Python environment and dependency lock. The source for the HTTP server lives
+in `runtime/python-workers/`. Each deployment copies it alongside one model
+implementation and one set of settings. Paths below are relative to
+`/mnt/ai-nvme/` on the AI host.
+
+| Worker ID | Source checkout and directory | Service directory | Environment directory |
+| --- | --- | --- | --- |
+| `clip` | `image-inference/clip/` | `images/clip/services/` | `images/clip/runtime/` |
+| `face` | `image-inference/face/` | `images/face/services/` | `images/face/runtime/` |
+| `paddle` | `image-inference/ocr/paddleocr/` | `images/ocr/services/paddleocr/` | `images/ocr/runtime/paddleocr/` |
+| `ocr` | `image-inference/ocr/easyocr/` | `images/ocr/services/easyocr/` | `images/ocr/runtime/easyocr/` |
+| `minilm` | `text-inference/minilm/` | `text/services/` | `text/runtime/` |
+
+Before rolling back to a release that uses the old top-level image paths,
+stop the image workers and restore the earlier directory layout on the AI
+drive. The release's `registry.json` lists the required model paths.
+
+The worker manifest `runtime/python-workers/sources.json` maps each worker to its module. The deployer hashes the model's `pyproject.toml` and `uv.lock` to identify its environment. That hash is part of the service release alongside the module, server and settings. On startup, systemd runs `worker_layout.py`, which resolves the service's pinned environment and replaces itself with the worker. uv can hardlink identical package files from the AI drive's cache across environments.
 
 The release includes the manager host code and the engine adapters it needs. The vLLM probe runs from `engines/radiance_cache_residency.py` inside that release. The desktop CLI, session indexes and Pi subscriber stay on the desktop. Existing GPU lock names and operation records are shared with earlier releases.
 
@@ -247,7 +375,15 @@ On the AI machine, `aimgr.service` reads `~/.config/aimgr/registry.json`
 and stores runtime history under `~/.local/state/aimgr/`. The desktop runs
 the SSH tunnel and the CLI.
 
-1. For a changed release, update the profiles and pinned inputs under `configs/`. Run `python3 registry.py --sync-client` after changing chat pins. This refreshes the client configuration in the engine checkout. Run tests before deploying.
+Run `aimgr deploy --prepare` to verify a candidate on AI. Run `aimgr deploy`
+in an idle gap to switch the manager, its packaged inference components and
+Pi settings. The qualified Qwen binaries must already be installed. This
+operation keeps the live chat engine running and refuses a mismatched native
+unit or binary. It checks the desktop profile and API after activation.
+A failed verification restores the prior selection. `aimgr rollback` uses
+the previous local receipt and requires a compatible native release.
+
+1. For a changed release, update the profiles and pinned inputs under `configs/`. Run `python3 registry.py --sync-client` after changing chat pins. This updates the Pi lifecycle profile and the launcher pins.
 2. `deploy.py` consumes the registry, worker files, locked dependencies and unit templates. It produces a hashed archive, verifies its contents on the host, prepares the environments and checks unit definitions. Activation requires a quiet gateway. It restarts only the manager and keeps the previous release.
 
 ```sh
@@ -261,7 +397,13 @@ ssh ai aimgr health qwen4
 ssh ai aimgr telemetry
 ```
 
-Use a normal `python3 deploy.py` deployment to run retention after activation. Installed manager releases live under `~/.local/share/aimgr/releases/` on the AI system drive. The shared worker and its locked environment have separate IDs in `vision-release.json`. Their release trees are under `/mnt/ai-nvme/shared/{services/vision,runtime/vision-rocm}/`. Units pin absolute paths to release directories. Models stay under the corresponding workload on the AI drive. Both shared directories keep `current` and `previous` release links. The `containers/` tree holds Podman storage.
+Use a normal `python3 deploy.py` deployment to run retention after activation. Installed manager releases live under `~/.local/share/aimgr/releases/` on the AI system drive. The manager records its packaged worker versions in `worker-releases.json`. Each worker keeps its own `current` and `previous` links under its service and runtime directories. Model weights remain under each workload's `models/` directory.
+
+### Deploy or roll back one worker
+
+From the aimgr checkout, run `python3 deploy.py --worker clip` to update just CLIP. Substitute any worker ID from the table. After a second release, `python3 deploy.py --rollback-worker clip` selects the previous service and its pinned environment. The worker must be unloaded and have no active or queued requests. The next request starts the selected release. Other workers and the gateway keep running.
+
+Use a full deployment for registry or unit changes. A full deployment selects the worker versions built from the current model checkouts. Retention protects selected releases, previous releases and the environments required by retained services.
 
 For a manager rollback, use the saved previous release directory on the AI host and run its own `python3 deploy.py install --keep-releases` when the gateway is idle. Verify hardware and engine paths before crossing a storage migration. The engine checkout documents the Qwen release layout and data ABI in `docs/RELEASE_LAYOUT.md`.
 
@@ -278,4 +420,4 @@ systemctl --user enable --now aimgr-tunnel.service
 
 ## Verification
 
-Run `uv run --frozen python -m pytest -q --standalone` to exercise the real gateway, GPU policy, scheduler and telemetry using simulated engine lifecycle data. With the matching sibling engine checkout, omit `--standalone` to also validate the client pins, deployment archive and tamper detection. The inference workflow checks out an exact manager commit. It tests the shared model identity and sensor API against the selected engine. Earlier engine versions without the vision runtime use standalone tests.
+Run `uv run --frozen python -m pytest -q --standalone` to exercise the real gateway, GPU policy, scheduler and telemetry using simulated engine lifecycle data. With the sibling repositories and the compatibility view available, omit `--standalone` to verify the actual release inputs.
