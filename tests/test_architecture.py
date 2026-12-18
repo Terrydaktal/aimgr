@@ -59,6 +59,8 @@ def test_manager_bundle_and_client_contract():
     assert cfg["contract"] == radiance_backend.legacy_contract(registry.pi_root() / "launchers/radiance")
     with tarfile.open(fileobj=io.BytesIO(deploy.bundle())) as bundle:
         assert "pi_model_backend.py" not in bundle.getnames()
+        assert "engines/kv_cache_store.py" in bundle.getnames()
+        assert not any(n.startswith("qwen_r9700_lab/") for n in bundle.getnames())
         assert {
             "chat_backend.py",
             "host_control.py",

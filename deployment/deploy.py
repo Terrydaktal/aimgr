@@ -177,6 +177,16 @@ def bundle():
             "maintenance.py": "telemetry",
         }.get(name, "deployment" if name.endswith(".service") else "")
         files[name] = (HERE / source / name).read_bytes()
+    files["cache_deployment.py"] = (
+        ROOT / "storage/llm_cache/deployment.py"
+    ).read_bytes()
+    files["engines/kv_cache_store.py"] = (
+        ROOT / "src/qwen_r9700_lab/kv_cache_store.py"
+    ).read_bytes()
+    files["cache_audit.py"] = (
+        checkout("QWEN38_ROOT", "qwen3.8-r9700")
+        / "src/qwen_r9700_lab/radiance_cache_audit.py"
+    ).read_bytes()
     launcher = config["contract"]["launcher"]
     files[config["legacy_unit"]] = (
         files[config["legacy_unit"]]

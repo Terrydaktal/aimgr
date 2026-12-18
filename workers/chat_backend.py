@@ -28,6 +28,7 @@ CONTAINER_ID = re.compile(r"[0-9a-f]{64}\Z")
 DEFERRED = 75
 GPU_BUSY = 76
 ERRORS = (
+    ImportError,
     OSError,
     ValueError,
     KeyError,

@@ -105,7 +105,15 @@ def run(req, cfg):
         backend.Controller(contract).stop(time.monotonic() + 900)
         return 0
     if action == "verify":
+        import runpy
+
         backend.Controller(contract).verify_release()
+        # Verify the pinned tail helper imports in the deployed package layout
+        # before switching any worker or closing admission.
+        if not callable(
+            runpy.run_path(contract["cache_module"]).get("request_tail_flush")
+        ):
+            raise ValueError("Snapshot tail flush helper unavailable")
         return 0
     if workers[target]["adapter"] == "python":
         with host_control.gpu_model_lock():

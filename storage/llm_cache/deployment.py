@@ -51,8 +51,18 @@ def live_view(model):
     return revision, {row.get("label") for row in sessions}
 
 
+def _store_module():
+    # The standalone manager release must not install a partial qwen_r9700_lab
+    # namespace. The pinned 3.8 flush helper probes that package by import.
+    if __name__ == "cache_deployment":
+        from engines import kv_cache_store
+    else:
+        from qwen_r9700_lab import kv_cache_store
+    return kv_cache_store
+
+
 def deployment():
-    from qwen_r9700_lab import kv_cache_store as store
+    store = _store_module()
 
     registry = Path.home() / ".config/aimgr/registry.json"
     worker = json.loads(registry.read_text())["workers"]["qwen4"]
@@ -80,7 +90,7 @@ def deployment():
 
 
 def deployed_store():
-    from qwen_r9700_lab import kv_cache_store as store
+    store = _store_module()
 
     model, identity, root = deployment()
     expected = store.QUALIFIED.get(identity)
@@ -112,7 +122,7 @@ def audit_metadata(root, storage):
 
 
 def legacy_revision(root):
-    from qwen_r9700_lab import kv_cache_store as store
+    store = _store_module()
 
     registry = json.loads((Path.home() / ".config/aimgr/registry.json").read_text())
     return store.legacy_revision(
@@ -121,7 +131,7 @@ def legacy_revision(root):
 
 
 def revisions(models, legacy_root):
-    from qwen_r9700_lab import kv_cache_store as store
+    store = _store_module()
 
     result = {}
     for model in models:
