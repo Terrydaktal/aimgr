@@ -66,7 +66,7 @@ class Scheduler:
         # XDG_RUNTIME_DIR survives a manager restart but not a reboot.
         self.path = path
         self.switch.restore(path)
-        self.peak_path = path.with_name("aimgr-vision-peaks.json")
+        self.peak_path = path.with_name("aimgr-worker-peaks.json")
         self.peaks = read_peaks(self.manager.workers, self.peak_path)
         if path.exists():
             data = json.loads(path.read_text())
@@ -362,7 +362,7 @@ class Scheduler:
                             "if_free": True,
                             **(
                                 {"device": "cpu"}
-                                if worker["kind"] == "vision"
+                                if worker["adapter"] == "python"
                                 and (self.switch.parked or self.switch.busy())
                                 else {}
                             ),
@@ -418,7 +418,7 @@ class Scheduler:
         stats = m.metrics[name]
         # One hour of mono 16 kHz FLAC can exceed 64 MiB. All reservations
         # still count towards the global background buffer budget.
-        if m.workers[name]["kind"] == "vision":
+        if m.workers[name]["adapter"] == "python":
             limit = 16 * 2**20
         elif request.path == "/transcribe_batch":
             limit = 48 * 2**20
@@ -519,7 +519,7 @@ class Scheduler:
                 client["active"] += 1
                 client["requests"] += 1
                 pending = False
-                if bulk and m.workers[name]["kind"] == "vision":
+                if bulk and m.workers[name]["adapter"] == "python":
                     self.bulk_until[name] = time.monotonic() + 240
                 stats["last_wait_ms"] = round((time.monotonic() - start) * 1000)
                 with self.usage.request(name, label, device):

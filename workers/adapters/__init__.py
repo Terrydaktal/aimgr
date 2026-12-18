@@ -79,15 +79,21 @@ class Fleet(Worker):
         }.get(state, "loading")
 
 
-class Vision(Worker):
+class PythonWorker(Worker):
     def read(self, info, result):
         actual = "gpu" if result["unit"] == self.spec["gpu_unit"] else "cpu"
         if info.get("model") != self.spec["model"] or info.get("device") != actual:
-            raise ValueError("Unexpected vision endpoint")
+            raise ValueError("Unexpected worker endpoint")
         for field in (
             "device",
             "runtime",
             "architecture",
+            "rgb_packet",
+            "engine_version",
+            "build",
+            "model_revision",
+            "loading_ms",
+            "config_fingerprint",
             "hip",
             "allocated_bytes",
             "peak_reserved_bytes",
@@ -107,6 +113,6 @@ class Whisper(Worker):
 TYPES = {
     "radiance-legacy": Legacy,
     "systemd-fleet": Fleet,
-    "vision": Vision,
+    "python": PythonWorker,
     "whisper": Whisper,
 }

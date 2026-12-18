@@ -380,7 +380,7 @@ class Manager:
             async with asyncio.timeout(3):
                 unit_info = await self.unit_info(worker["unit"])
                 unit = unit_info["ActiveState"]
-                if worker["kind"] == "vision":
+                if worker["adapter"] == "python":
                     accel_info = await self.unit_info(worker["gpu_unit"])
                     accel = accel_info["ActiveState"]
                     if accel not in ("inactive", "failed") or (
@@ -389,7 +389,7 @@ class Manager:
                         unit_info = accel_info
                         unit = accel
                         result["unit"] = worker["gpu_unit"]
-                if worker["kind"] == "vision" and unit in ("active", "activating"):
+                if worker["adapter"] == "python" and unit in ("active", "activating"):
                     result["device"] = (
                         "gpu" if result["unit"] == worker["gpu_unit"] else "cpu"
                     )
@@ -458,7 +458,7 @@ class Manager:
         if req.get("device") is not None and (
             req["device"] not in ("auto", "gpu", "cpu")
             or action not in ("start", "load")
-            or self.workers.get(name, {}).get("kind") != "vision"
+            or self.workers.get(name, {}).get("adapter") != "python"
         ):
             raise ValueError(
                 "--device requires a vision start or load and auto, gpu or cpu"
@@ -506,7 +506,7 @@ class Manager:
             automatic
             and action == "promote"
             and name in self.scheduler.lanes
-            and self.workers[name]["kind"] == "vision"
+            and self.workers[name]["adapter"] == "python"
         )
         if (action not in ACTIONS and not promotion) or name == "all":
             raise ValueError("Specify a worker and a supported action")
@@ -711,7 +711,7 @@ class Manager:
             | {
                 f"/v1/vision/{n}"
                 for n, w in self.workers.items()
-                if w["kind"] == "vision"
+                if w["adapter"] == "python"
             }
         ):
             app.router.add_post(path, self.proxy)

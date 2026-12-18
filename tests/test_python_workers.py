@@ -39,31 +39,33 @@ def host(monkeypatch):
     )
 
 
-def test_paddle_cpu_only(host):
-    spec = host.workers["paddle"]
-    assert spec["model_dir"].endswith("/ocr/models/paddleocr/PP-OCRv5_mobile_det")
-    assert host.workers["minilm"]["model_dir"].endswith("/text/models/all-MiniLM-L6-v2")
-    req = {"target": "paddle", "action": "start"}
-    assert host.life.vision(req, host.cfg)[0] == spec["unit"]
-    for override in ({"device": "gpu"}, {"action": "promote"}):
-        with pytest.raises(ValueError, match="only supports CPU"):
-            host.life.vision(req | override, host.cfg)
+def test_model_storage_follows_workload_kind(host):
+    drive = host.cfg["drive"]
+    assert {name: row["model_dir"] for name, row in host.workers.items()
+            if row["adapter"] == "python"} == {
+        "clip": f"{drive}/images/clip/models/ViT-L-16-SigLIP2-384/openclip",
+        "face": f"{drive}/images/face/models/insightface/buffalo_l",
+        "paddle": f"{drive}/images/ocr/models/paddleocr/PP-OCRv5_mobile_det",
+        "ocr": f"{drive}/images/ocr/models/easyocr",
+        "minilm": f"{drive}/text/models/all-MiniLM-L6-v2",
+    }
+    assert len({host.workers[k]["unit"] for k in ("clip", "face", "paddle", "ocr", "minilm")}) == 5
 
 
-@pytest.mark.parametrize("name", ["clip", "ocr", "face", "minilm"])
+@pytest.mark.parametrize("name", ["clip", "ocr", "face", "minilm", "paddle"])
 def test_device_selection(host, name):
     req = {"target": name, "action": "start"}
     worker = host.workers[name]
-    assert host.life.vision(req, host.cfg) == (
+    assert host.life.python_worker(req, host.cfg) == (
         worker["gpu_unit"],
         {"device": "gpu", "fallback_reason": None, "started": True},
     )
-    unit, details = host.life.vision(dict(req, device="cpu"), host.cfg)
+    unit, details = host.life.python_worker(dict(req, device="cpu"), host.cfg)
     assert unit == worker["unit"] and details["device"] == "cpu"
     host.active.add(worker["gpu_unit"])
     with pytest.raises(RuntimeError, match="already runs"):
-        host.life.vision(dict(req, device="cpu"), host.cfg)
-    assert host.life.vision(dict(req, action="stop"), host.cfg)[0] == worker["gpu_unit"]
+        host.life.python_worker(dict(req, device="cpu"), host.cfg)
+    assert host.life.python_worker(dict(req, action="stop"), host.cfg)[0] == worker["gpu_unit"]
 
 
 @pytest.mark.parametrize(
@@ -86,10 +88,10 @@ def test_auto_falls_back_but_gpu_defers(host, conflict, monkeypatch):
     else:
         host.active.add(host.workers[conflict]["unit"])
     req = {"target": "ocr", "action": "load"}
-    unit, details = host.life.vision(req, host.cfg)
+    unit, details = host.life.python_worker(req, host.cfg)
     assert unit == host.workers["ocr"]["unit"]
     assert details["device"] == "cpu" and details["fallback_reason"]
-    assert host.life.vision(dict(req, device="gpu"), host.cfg) == 75
+    assert host.life.python_worker(dict(req, device="gpu"), host.cfg) == 75
 
 
 def test_gpu_peer_budget_and_handoff(host, monkeypatch):
@@ -99,9 +101,9 @@ def test_gpu_peer_budget_and_handoff(host, monkeypatch):
         raise ConnectionRefusedError
 
     monkeypatch.setattr(http.client, "HTTPConnection", loading)
-    assert "7680 MiB" in host.life.vision_conflict(host.cfg, "ocr")
+    assert "7680 MiB" in host.life.worker_conflict(host.cfg, "ocr")
     assert host.life.run({"target": "qwen38", "action": "handoff"}, host.cfg) == 75
-    with pytest.raises(RuntimeError, match="vision worker"):
+    with pytest.raises(RuntimeError, match="Python worker"):
         host.life.run({"target": "whisper", "action": "guard"}, host.cfg)
 
 
@@ -114,7 +116,7 @@ def test_device_flag_scope(host, name, action):
 
 def test_stop_checks_systemd_invocation(host):
     with pytest.raises(RuntimeError, match="Worker changed"):
-        host.life.vision(
+        host.life.python_worker(
             {"target": "face", "action": "stop", "expected_invocation": "previous"},
             host.cfg,
         )
@@ -126,8 +128,8 @@ def test_learned_budget_changes_real_placement(host, tmp_path, monkeypatch):
     monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path))
     w = host.workers["clip"]
     req = {"target": "clip", "action": "start"}
-    assert host.life.vision(req, host.cfg)[1]["device"] == "gpu"
-    (tmp_path / "aimgr-vision-peaks.json").write_text(
+    assert host.life.python_worker(req, host.cfg)[1]["device"] == "gpu"
+    (tmp_path / "aimgr-worker-peaks.json").write_text(
         json.dumps({"clip": {"model": w["model"], "bytes": 4096 * 2**20}})
     )
-    assert host.life.vision(req, host.cfg)[1]["device"] == "cpu"
+    assert host.life.python_worker(req, host.cfg)[1]["device"] == "cpu"

@@ -1,0 +1,14 @@
+[Unit]
+Description=aimgr CPU Python worker (%i)
+ConditionPathIsMountPoint=@DRIVE@
+
+[Service]
+Type=exec
+NotifyAccess=main
+Restart=no
+UMask=0077
+Environment=HF_HUB_OFFLINE=1 OMP_NUM_THREADS=4 OPENBLAS_NUM_THREADS=2 PYTHONDONTWRITEBYTECODE=1
+WorkingDirectory=@DRIVE@
+ExecStart=/usr/bin/python3 %h/.local/share/aimgr/current/worker_layout.py %i --device cpu
+PrivateDevices=yes
+NoNewPrivileges=yes

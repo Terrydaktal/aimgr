@@ -49,6 +49,26 @@ def standalone_engine(request, monkeypatch):
         ),
         resource_number=Mock(side_effect=AssertionError("unexpected GPU access")),
     )
+    import registry
+
+    # The standalone job has no qualified systemd unit. Test its mount
+    # validation separately with the explicit release fixtures.
+    if not (registry.checkout("QWEN4_ROOT", "qwen4-r9700") / "llm/qwen4/qwen4-radiance.service").exists():
+        from pathlib import Path
+
+        configs = Path(registry.__file__).parent / "configs"
+        release = json.loads((configs / "profiles.json").read_text())["backends"][
+            "qwen4"
+        ]["release"]
+        drive = json.loads((configs / "models.json").read_text())["drive"]
+        monkeypatch.setattr(
+            registry,
+            "qualified_unit",
+            lambda: (
+                f"{drive}/llm/qwen/runtime/qwen4/releases/{release}/radiance:/opt/radiance/bin/radiance:ro "
+                f"{drive}/llm/qwen/services/qwen4/releases/{release}/radiance.yaml:/etc/radiance.yaml:ro"
+            ),
+        )
     monkeypatch.setitem(sys.modules, "radiance_backend", backend)
     monkeypatch.setitem(
         sys.modules, "qwen_r9700_lab", SimpleNamespace(radiance_backend=backend)

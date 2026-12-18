@@ -1,0 +1,14 @@
+[Unit]
+Description=aimgr ROCm Python worker (%i)
+ConditionPathIsMountPoint=@DRIVE@
+
+[Service]
+Type=exec
+NotifyAccess=main
+Restart=no
+UMask=0077
+Environment=HF_HUB_OFFLINE=1 OMP_NUM_THREADS=4 OPENBLAS_NUM_THREADS=2 PYTHONDONTWRITEBYTECODE=1
+WorkingDirectory=@DRIVE@
+ExecStartPre=/usr/bin/python3 %h/.local/share/aimgr/current/lifecycle.py guard-worker %i
+ExecStart=/usr/bin/python3 %h/.local/share/aimgr/current/worker_layout.py %i --device gpu
+NoNewPrivileges=yes

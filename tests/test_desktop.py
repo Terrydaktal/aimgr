@@ -180,7 +180,8 @@ def test_cache_runs_with_only_engine_adapters(tmp_path):
     package = tmp_path / "src/qwen_r9700_lab"
     package.mkdir(parents=True)
     for name in ("__init__", "kv_cache_store", "radiance_cache_audit", "radiance_memory"):
-        shutil.copyfile(registry.ROOT / "src/qwen_r9700_lab" / f"{name}.py", package / f"{name}.py")
+        root = registry.ROOT if name in ("__init__", "kv_cache_store") else registry.checkout("QWEN38_ROOT", "qwen3.8-r9700")
+        shutil.copyfile(root / "src/qwen_r9700_lab" / f"{name}.py", package / f"{name}.py")
     result = subprocess.run(
         [sys.executable, str(Path(desktop.__file__)), "llm", "cache", "invalid-command"],
         env={**os.environ, "INFERENCE_ROOT": str(tmp_path), "PYTHONPATH": ""},

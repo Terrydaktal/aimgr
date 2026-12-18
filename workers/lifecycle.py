@@ -11,17 +11,17 @@ import host_control
 import radiance_backend as backend
 from resources import (
     check_peers,
-    gpu_vision,
+    gpu_workers,
     service,
     start_conflict,
     verify_stop,
-    vision_conflict,
+    worker_conflict,
 )
 
 from registry import CONFIG
 
 
-def vision(req, cfg):
+def python_worker(req, cfg):
     target = req["target"]
     worker = cfg["workers"][target]
     requested = req.get("device") or "auto"
@@ -38,7 +38,7 @@ def vision(req, cfg):
     if req["action"] == "promote":
         if not cpu_active or gpu_active or not req.get("expected_invocation"):
             raise RuntimeError("CPU worker no longer available")
-        if reason := vision_conflict(cfg, target):
+        if reason := worker_conflict(cfg, target):
             print(json.dumps({"state": "busy", "reason": reason}))
             return chat.DEFERRED
         verify_stop(worker, req)
@@ -69,7 +69,7 @@ def vision(req, cfg):
     elif requested == "cpu":
         selected = "cpu"
     else:
-        reason = vision_conflict(cfg, target)
+        reason = worker_conflict(cfg, target)
         if reason and requested == "gpu":
             print(json.dumps({"target": target, "state": "busy", "reason": reason}))
             return chat.DEFERRED
@@ -90,13 +90,13 @@ def run(req, cfg):
     target, action = req["target"], req["action"]
     if action == "current":
         return chat.current_on_host(backend, contract, profiles, host=host_control)
-    if action == "guard-vision":
-        if reason := vision_conflict(cfg, target):
+    if action == "guard-worker":
+        if reason := worker_conflict(cfg, target):
             raise RuntimeError(reason)
         return 0
     if action == "guard":
-        if gpu_vision(workers):
-            raise RuntimeError("A vision worker is using the R9700")
+        if gpu_workers(workers):
+            raise RuntimeError("A Python worker is using the R9700")
         check_peers(workers, target)
         if target == legacy:
             backend.Controller(contract).verify_release()
@@ -107,9 +107,9 @@ def run(req, cfg):
     if action == "verify":
         backend.Controller(contract).verify_release()
         return 0
-    if workers[target]["kind"] == "vision":
+    if workers[target]["adapter"] == "python":
         with host_control.gpu_model_lock():
-            return vision(req, cfg)
+            return python_worker(req, cfg)
     if (
         action in ("start", "load", "handoff")
         or (action == "legacy" and req["operation"] == "start")

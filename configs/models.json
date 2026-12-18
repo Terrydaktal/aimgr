@@ -1,6 +1,5 @@
 {
   "drive": "/mnt/ai-nvme",
-  "shared": "shared",
   "legacy_unit": "qwen38-radiance.service",
   "pins": {
     "MODEL_ID": "qwen3.8-27b-uncensored-mxfp4-public-snapshot-candidate",
@@ -28,6 +27,7 @@
   "retention": {
     "keep": 2,
     "grace_days": 7,
+    "history_days": 30,
     "log_mib": 4,
     "log_backups": 3
   },
@@ -43,7 +43,7 @@
       "unit": "transcription-server-rocm.service"
     },
     "clip": {
-      "kind": "vision",
+      "kind": "clip",
       "idle_seconds": 120,
       "model": "ViT-L-16-SigLIP2-384",
       "port": 18101,
@@ -51,7 +51,7 @@
       "weights": "ViT-L-16-SigLIP2-384/openclip"
     },
     "ocr": {
-      "kind": "vision",
+      "kind": "ocr",
       "idle_seconds": 120,
       "model": "easyocr-english",
       "port": 18102,
@@ -59,7 +59,7 @@
       "weights": "easyocr"
     },
     "face": {
-      "kind": "vision",
+      "kind": "face",
       "idle_seconds": 120,
       "model": "buffalo_l",
       "port": 18103,
@@ -67,22 +67,19 @@
       "weights": "insightface/buffalo_l"
     },
     "paddle": {
-      "kind": "vision",
+      "kind": "ocr",
       "idle_seconds": 120,
       "model": "PP-OCRv5_mobile_det",
       "port": 18104,
-      "cpu_only": true,
-      "budget_mib": 0,
-      "storage": "ocr",
+      "budget_mib": 1536,
       "weights": "paddleocr/PP-OCRv5_mobile_det"
     },
     "minilm": {
-      "kind": "vision",
+      "kind": "text",
       "idle_seconds": 120,
       "model": "sentence-transformers/all-MiniLM-L6-v2",
       "port": 18105,
       "budget_mib": 1536,
-      "storage": "text",
       "weights": "all-MiniLM-L6-v2"
     }
   }

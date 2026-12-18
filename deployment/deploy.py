@@ -12,6 +12,8 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 if HERE.name == "deployment":
     HERE = HERE.parent
+    sys.path.insert(0, str(HERE))
+from worker_layout import directories, selected
 
 
 def worker_identity(files):
@@ -111,13 +113,17 @@ def worker_payload(root, config, only=None):
 
 
 def bundle():
-    from registry import ROOT, generate
+    from api.compatibility import verify
+    from registry import ROOT, checkout, generate
 
     config = generate()
+    verify(config["workers"])
     files = {"registry.json": json.dumps(config, indent=2).encode()}
     for name in (
         "gateway.py",
+        "api_routes.py",
         "vision_cache.py",
+        "inspect_host.py",
         "lifecycle.py",
         "host_control.py",
         "resources.py",
@@ -135,23 +141,34 @@ def bundle():
         "scheduler.py",
         "handover.py",
         "telemetry/usage.py",
+        "telemetry/operations.py",
         "control.py",
         "registry.py",
         "pyproject.toml",
         "uv.lock",
         "deploy.py",
+        "rollback.py",
+        "worker_layout.py",
         "aimgr.service",
-        "aimgr-vision@.service",
-        "aimgr-vision-gpu@.service",
+        "aimgr-worker@.service",
+        "aimgr-worker-gpu@.service",
         config["legacy_unit"],
         config["workers"][config["audio"]]["unit"],
     ):
         source = {
-            "control.py": "gateway", "gateway.py": "gateway",
+            "control.py": "gateway",
+            "gateway.py": "gateway",
+            "api_routes.py": "gateway",
             "vision_cache.py": "gateway",
+            "inspect_host.py": "diagnostics",
+            "rollback.py": "deployment",
             "host_control.py": "workers",
-            "lifecycle.py": "workers", "chat_backend.py": "workers", "adapters.py": "workers",
-            "handover.py": "scheduler", "scheduler.py": "scheduler", "resources.py": "scheduler",
+            "lifecycle.py": "workers",
+            "chat_backend.py": "workers",
+            "adapters.py": "workers",
+            "handover.py": "scheduler",
+            "scheduler.py": "scheduler",
+            "resources.py": "scheduler",
             "maintenance.py": "telemetry",
         }.get(name, "deployment" if name.endswith(".service") else "")
         files[name] = (HERE / source / name).read_bytes()
@@ -161,36 +178,23 @@ def bundle():
         .replace(b"@DIRECTORY@", str(Path(launcher).parent).encode())
         .replace(b"@LAUNCHER@", launcher.encode())
     )
-    for name in (
-        "src/qwen_r9700_lab/radiance_backend.py",
-        "runtime/vision/worker.py",
-        "runtime/vision/uv.lock",
-        "runtime/vision/pyproject.toml",
-    ):
-        files[name if name.startswith("runtime/") else Path(name).name] = (
-            ROOT / name
-        ).read_bytes()
+    files["qualified/qwen4-radiance.service"] = (
+        checkout("QWEN4_ROOT", "qwen4-r9700") / "llm/qwen4/qwen4-radiance.service"
+    ).read_bytes()
+    files["qualified/native.sha256"] = (checkout("QWEN4_ROOT", "qwen4-r9700") / "llm/qwen4/native.sha256").read_bytes()
+    files["profiles.json"] = (HERE / "configs/profiles.json").read_bytes()
+    files["radiance_backend.py"] = (
+        ROOT / "src/qwen_r9700_lab/radiance_backend.py"
+    ).read_bytes()
     files["engines/radiance_cache_residency.py"] = (
         ROOT / "src/qwen_r9700_lab/radiance_cache_residency.py"
     ).read_bytes()
-    env_id = hashlib.sha256(
-        files["runtime/vision/pyproject.toml"] + files["runtime/vision/uv.lock"]
-    ).hexdigest()[:16]
-    worker_id = hashlib.sha256(files["runtime/vision/worker.py"]).hexdigest()[:16]
-    files["vision-release.json"] = json.dumps(
-        {"env": env_id, "worker": worker_id}
-    ).encode()
-    for name in ("aimgr-vision@.service", "aimgr-vision-gpu@.service"):
-        files[name] = (
-            files[name]
-            .replace(b"@ENV@", env_id.encode())
-            .replace(b"@WORKER@", worker_id.encode())
-        )
+    payload, releases = worker_payload(ROOT, config)
+    files.update(payload)
     for name, payload in files.items():
         if name.endswith(".service"):
             files[name] = (
                 payload.replace(b"@DRIVE@", config["drive"].encode())
-                .replace(b"@SHARED@", config["shared"].encode())
                 .replace(b"@LEGACY@", config["legacy"].encode())
                 .replace(b"@AUDIO@", config["audio"].encode())
             )
@@ -200,10 +204,14 @@ def bundle():
             "files": {
                 name: hashlib.sha256(data).hexdigest() for name, data in files.items()
             },
-            "vision": {"worker": worker_id, "env": env_id},
+            "python_workers": releases,
         },
         indent=2,
     ).encode()
+    return pack(files)
+
+
+def pack(files):
     archive = io.BytesIO()
     with tarfile.open(fileobj=archive, mode="w") as tar:
         for name, data in files.items():
@@ -235,7 +243,7 @@ def link(path, target):
     tmp.replace(path)
 
 
-def select_shared(directory):
+def select_release(directory):
     """Index deployed code by release. Systemd still uses immutable paths."""
     parent = directory.parent.parent
     current = parent / "current"
@@ -275,6 +283,186 @@ def sync_env(project, cache_root):
     run("uv", "sync", "--frozen", "--no-dev", cwd=project, env=env)
 
 
+def stage_worker(payload, config, name, release):
+    drive = Path(config["drive"])
+    services, runtime = directories(drive, name)
+    folder = payload / "payload" / name
+    lock = {p: (folder / p).read_bytes() for p in ("pyproject.toml", "uv.lock")}
+    modules = {}
+    for key in release["modules"]:
+        if Path(key).name != key or not (
+            key.endswith(".py") or key in {"environment", "worker-settings.json"}
+        ):
+            raise RuntimeError("Invalid worker module name")
+        modules[key] = (folder / key).read_bytes()
+    if (
+        worker_identity(lock) != release["env"]
+        or worker_identity(modules) != release["worker"]
+        or modules["environment"] != release["env"].encode()
+    ):
+        raise RuntimeError(f"Changed {name} release")
+    check_settings(config, name, modules["worker-settings.json"])
+    env = runtime / "releases" / release["env"]
+    service = services / "releases" / release["worker"]
+    for directory, files in ((env, lock), (service, modules)):
+        if directory.resolve() != directory:
+            raise RuntimeError(f"Unexpected symlink in {directory}")
+        for key, data in files.items():
+            path = directory / key
+            if path.is_symlink() or (path.exists() and path.read_bytes() != data):
+                raise RuntimeError(f"Worker release content changed: {path}")
+            if not path.exists():
+                replace(path, data)
+        receipt = {
+            "schema": 1,
+            "release": directory.name,
+            "files": {k: hashlib.sha256(v).hexdigest() for k, v in files.items()},
+        }
+        replace(
+            directory / "build-manifest.json", json.dumps(receipt, indent=2).encode()
+        )
+    if not (env / "ready").exists():
+        # Build in place. uv hardlinks identical wheel files via this drive's cache.
+        sync_env(env, drive)
+    python = env / ".venv/bin/python"
+    run(
+        "uv",
+        "pip",
+        "check",
+        "--python",
+        python,
+        env=dict(os.environ, UV_CACHE_DIR=str(drive / ".cache/uv")),
+    )
+    imports = {
+        "clip": "open_clip, cv2",
+        "face": "onnx2torch, onnxruntime, cv2, skimage.transform",
+        "ocr": "easyocr, cv2",
+        "paddle": "paddleocr, paddle, cv2",
+        "minilm": "sentence_transformers",
+    }
+    module = json.loads(modules["worker-settings.json"])[name]["module"]
+    run(
+        python,
+        "-B",
+        "-c",
+        "import worker, torch, importlib, sys; assert torch.version.hip; "
+        f"import {imports[name]}; "
+        "assert callable(getattr(importlib.import_module(sys.argv[1]), sys.argv[2]))",
+        module,
+        name,
+        cwd=service,
+        env=dict(os.environ, PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK="True"),
+    )
+    replace(env / "ready", release["env"].encode())
+    return service, env
+
+
+def check_settings(config, name, data):
+    settings = json.loads(data)
+    spec = config["workers"][name]
+    if (
+        set(settings) != {name}
+        or spec["adapter"] != "python"
+        or any(
+            settings[name][k] != spec[k]
+            for k in ("budget_mib", "port", "model", "model_dir")
+        )
+        or settings[name]["gpu_pci"] != Path(config["gpu"]["sysfs"]).name
+    ):
+        raise RuntimeError(
+            "Worker settings differ from the manager. Deploy the full manager release."
+        )
+
+
+def activate_workers(pairs):
+    """Return a snapshot so a failed manager restart can undo all selections."""
+    snapshot = {}
+    try:
+        for service, env in pairs:
+            for directory in (env, service):
+                for key in ("current", "previous"):
+                    link_path = directory.parent.parent / key
+                    if link_path.exists() and not link_path.is_symlink():
+                        raise RuntimeError(f"Unsafe release pointer {link_path}")
+                    snapshot[link_path] = (
+                        link_path.readlink() if link_path.is_symlink() else None
+                    )
+                select_release(directory)
+    except Exception:
+        restore_pointers(snapshot)
+        raise
+    return snapshot
+
+
+def restore_pointers(snapshot):
+    for path, target in snapshot.items():
+        if target is None:
+            path.unlink(missing_ok=True)
+        else:
+            link(path, target)
+
+
+def previous_pair(config, name):
+    services, _ = directories(config["drive"], name)
+    if not (services / "previous").is_symlink():
+        raise RuntimeError(f"No previous independent release for {name}")
+    service, env = selected(config["drive"], name, "previous")
+    for directory in (service, env):
+        verify_bundle(directory)
+    check_settings(config, name, (service / "worker-settings.json").read_bytes())
+    return service, env
+
+
+def update_one(name, rollback):
+    """On the AI host select one worker, leaving systemd and the manager alone."""
+    import tempfile
+
+    os.umask(0o077)
+    verify_bundle(HERE)
+    config = json.loads((HERE / "registry.json").read_text())
+    drive = Path(config["drive"])
+    if not drive.is_mount():
+        raise RuntimeError("AI NVMe unavailable")
+    if rollback:
+        pair = previous_pair(config, name)
+    else:
+        with tempfile.TemporaryDirectory() as tmp:
+            with tarfile.open(fileobj=sys.stdin.buffer, mode="r|") as archive:
+                archive.extractall(tmp, filter="data")
+            releases = json.loads((Path(tmp) / "worker-releases.json").read_text())
+            if set(releases) != {name}:
+                raise RuntimeError("Unexpected worker package")
+            pair = stage_worker(Path(tmp), config, name, releases[name])
+    if selected(drive, name) == pair:
+        print(f"{name} already uses {pair[0].name}")
+        return
+    state = json.loads(subprocess.check_output([HERE / "control.py", "status", name]))[
+        name
+    ]
+    if state["active"] or state["queued"] or state["service"] != "inactive":
+        raise RuntimeError(f"Wait for {name} to unload before switching releases")
+    activate_workers([pair])
+    print(f"Selected {name} service {pair[0].name} with runtime {pair[1].name}")
+
+
+def deploy_one(name, rollback):
+    from registry import ROOT, generate
+
+    config = generate()
+    if config["workers"].get(name, {}).get("adapter") != "python":
+        raise ValueError("Specify an image or text worker from the registry")
+    mode = "rollback-worker" if rollback else "install-worker"
+    data = b"" if rollback else pack(worker_payload(ROOT, config, only=name)[0])
+    run(
+        "ssh",
+        "-o",
+        "BatchMode=yes",
+        "ai",
+        f"cd .local/share/aimgr/current && python3 deploy.py {mode} {name}",
+        input=data,
+    )
+
+
 def install(*, prepare=False, keep_releases=False):
     os.umask(0o077)
     verify_bundle(HERE)
@@ -299,6 +487,8 @@ def install(*, prepare=False, keep_releases=False):
         info = json.loads(subprocess.check_output([current / "control.py", "metrics"]))
         if (
             info.get("transition")
+            or info.get("jobs")
+            or info.get("frame_cache", {}).get("leases")
             or info.get("handover", {}).get("waiting_chat")
             or info.get("draining")
             or any(
@@ -307,62 +497,14 @@ def install(*, prepare=False, keep_releases=False):
         ):
             raise RuntimeError("Gateway in use")
 
-    check_idle()
+    if not prepare:
+        check_idle()
     sync_env(HERE, home)
     run(HERE / ".venv/bin/python", "-c", "import gateway, lifecycle", cwd=HERE)
-    release = json.loads((HERE / "vision-release.json").read_text())
-    base = drive / config["shared"] / "runtime/vision-rocm"
-    vision = base / "releases" / release["env"]
-    inputs = {
-        name: (HERE / "runtime/vision" / name).read_bytes()
-        for name in ("pyproject.toml", "uv.lock")
-    }
-    if (vision / "ready").exists() and any(
-        (vision / k).read_bytes() != v for k, v in inputs.items()
-    ):
-        raise RuntimeError("Vision environment lock mismatch")
-    if not (vision / "ready").exists():
-        for name, data in inputs.items():
-            replace(vision / name, data)
-        # Console scripts embed the absolute environment path. Build each
-        # release in place, sharing wheel contents via the drive's uv cache.
-        sync_env(vision, drive)
-    run(
-        vision / ".venv/bin/python",
-        "-c",
-        "import torch, easyocr, open_clip, onnx2torch, onnxruntime, sentence_transformers; assert torch.version.hip",
-        cwd=vision,
-    )
-    run(
-        vision / ".venv/bin/python",
-        "-c",
-        "import torch, paddleocr, paddle",
-        cwd=vision,
-        env=dict(os.environ, PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK="True"),
-    )
-    replace(vision / "ready", release["env"].encode())
-    # One executable for the shared runtime. Weights stay in each model store.
-    dest = (
-        drive
-        / config["shared"]
-        / "services/vision/releases"
-        / release["worker"]
-        / "worker.py"
-    )
-    code = (HERE / "runtime/vision/worker.py").read_bytes()
-    if dest.exists() and dest.read_bytes() != code:
-        raise RuntimeError("Vision release content changed")
-    if not dest.exists():
-        replace(dest, code)
-    for directory, files in ((vision, inputs), (dest.parent, {"worker.py": code})):
-        receipt = {
-            "schema": 1,
-            "release": directory.name,
-            "files": {k: hashlib.sha256(v).hexdigest() for k, v in files.items()},
-        }
-        replace(
-            directory / "build-manifest.json", json.dumps(receipt, indent=2).encode()
-        )
+    releases = json.loads((HERE / "worker-releases.json").read_text())
+    staged = [
+        stage_worker(HERE, config, name, release) for name, release in releases.items()
+    ]
     from lifecycle import run as operation
 
     operation(
@@ -377,27 +519,90 @@ def install(*, prepare=False, keep_releases=False):
                 unit.read_text().replace("%h/.local/share/aimgr/current", str(HERE))
             )
         run("systemd-analyze", "--user", "verify", *Path(tmp).glob("*.service"))
+    # Only activate against a fully qualified engine. No implicit container restart.
+    profile = config["profiles"]["qwen4"]
+    root4 = drive / "llm/qwen"
+    version = profile["release"]
+    if (units / profile["unit"]).read_bytes() != (
+        HERE / "qualified/qwen4-radiance.service"
+    ).read_bytes():
+        raise RuntimeError(
+            "Installed Qwen4 unit differs from qualified inference release"
+        )
+    for record in (HERE / "qualified/native.sha256").read_text().splitlines():
+        expected, filename = record.split()
+        area = "services" if filename == "radiance.yaml" else "runtime"
+        path = root4 / area / "qwen4/releases" / version / filename
+        if (
+            Path(filename).name != filename
+            or hashlib.sha256(path.read_bytes()).hexdigest() != expected
+        ):
+            raise RuntimeError(f"Qualified engine file changed: {filename}")
     if prepare:
         return
+    for name, release in releases.items():
+        if not (root / "current").exists():
+            break
+        try:
+            service, _ = selected(drive, name)
+        except (OSError, RuntimeError):
+            continue
+        if service.name != release["worker"]:
+            spec = config["workers"][name]
+            states = subprocess.check_output(
+                [
+                    "systemctl",
+                    "--user",
+                    "show",
+                    "-p",
+                    "ActiveState",
+                    "--value",
+                    spec["unit"],
+                    spec["gpu_unit"],
+                ],
+                text=True,
+            ).split()
+            if len(states) != 2 or not set(states) <= {"inactive", "failed"}:
+                raise RuntimeError(
+                    f"Wait for {name} to unload before replacing its deployment"
+                )
     check_idle()
     old = current.resolve() if current.exists() else None
-    if old and old != HERE:
-        link(root / "previous", old)
-    for unit in HERE.glob("*.service"):
-        replace(units / unit.name, unit.read_bytes())
-    for name, spec in config["workers"].items():
-        if spec["adapter"] == "systemd-fleet":
-            replace(
-                units / (spec["unit"] + ".d") / "10-aimgr.conf",
-                f"[Service]\nExecStartPre=/usr/bin/python3 %h/.local/share/aimgr/current/lifecycle.py guard {name}\n".encode(),
-            )
-    (home / ".local/state/aimgr").mkdir(parents=True, exist_ok=True)
-    link(current, HERE)
-    link(home / ".config/aimgr/registry.json", current / "registry.json")
-    link(home / ".local/bin/aimgr", current / "control.py")
-    run("systemctl", "--user", "daemon-reload")
-    run("systemctl", "--user", "enable", "aimgr.service")
+    from rollback import Snapshot
+
+    backup = Snapshot(
+        [
+            root / "previous",
+            current,
+            home / ".config/aimgr/registry.json",
+            home / ".local/bin/aimgr",
+            *[units / u.name for u in HERE.glob("*.service")],
+            *[
+                units / (w["unit"] + ".d") / "10-aimgr.conf"
+                for w in config["workers"].values()
+                if w["adapter"] == "systemd-fleet"
+            ],
+        ]
+    )
+    snapshot = {}
     try:
+        if old and old != HERE:
+            link(root / "previous", old)
+        for unit in HERE.glob("*.service"):
+            replace(units / unit.name, unit.read_bytes())
+        for name, spec in config["workers"].items():
+            if spec["adapter"] == "systemd-fleet":
+                replace(
+                    units / (spec["unit"] + ".d") / "10-aimgr.conf",
+                    f"[Service]\nExecStartPre=/usr/bin/python3 %h/.local/share/aimgr/current/lifecycle.py guard {name}\n".encode(),
+                )
+        (home / ".local/state/aimgr").mkdir(parents=True, exist_ok=True)
+        link(current, HERE)
+        link(home / ".config/aimgr/registry.json", current / "registry.json")
+        link(home / ".local/bin/aimgr", current / "control.py")
+        run("systemctl", "--user", "daemon-reload")
+        run("systemctl", "--user", "enable", "aimgr.service")
+        snapshot = activate_workers(staged)
         run(
             "systemctl",
             "--user",
@@ -431,17 +636,19 @@ def install(*, prepare=False, keep_releases=False):
                 time.sleep(0.3)
             else:
                 raise RuntimeError("Hardware history handover failed")
+        from inspect_host import doctor
+
+        report = doctor(config, list(config["workers"]))
+        if not report["ok"]:
+            raise RuntimeError(f"Post-deployment checks failed: {report['checks']}")
     except Exception:
+        restore_pointers(snapshot)
+        backup.restore()
         if old and old != HERE:
-            link(current, old)
-            for unit in old.glob("*.service"):
-                replace(units / unit.name, unit.read_bytes())
             run("systemctl", "--user", "daemon-reload")
             run("systemctl", "--user", "restart", "aimgr.service")
         raise
 
-    select_shared(vision)
-    select_shared(dest.parent)
     if keep_releases:
         return
     # A failed cleanup must never roll back a healthy deployment.
@@ -451,7 +658,7 @@ def install(*, prepare=False, keep_releases=False):
         units = [
             spec[field]
             for spec in config["workers"].values()
-            if spec["kind"] == "vision"
+            if spec["adapter"] == "python"
             for field in ("unit", "gpu_unit")
         ]
         states = subprocess.check_output(
@@ -461,7 +668,7 @@ def install(*, prepare=False, keep_releases=False):
         prune(
             root,
             config,
-            vision_idle=len(states) == len(units)
+            workers_idle=len(states) == len(units)
             and all(s in ("inactive", "failed") for s in states),
         )
     except (
@@ -476,7 +683,11 @@ def install(*, prepare=False, keep_releases=False):
 
 if __name__ == "__main__":
     args = sys.argv[1:]
-    if (
+    if len(args) == 2 and args[0] in ("--worker", "--rollback-worker"):
+        deploy_one(args[1], args[0] == "--rollback-worker")
+    elif len(args) == 2 and args[0] in ("install-worker", "rollback-worker"):
+        update_one(args[1], args[0] == "rollback-worker")
+    elif (
         args
         and args[0] == "install"
         and args[1:] in ([], ["--prepare"], ["--keep-releases"])
@@ -496,4 +707,6 @@ if __name__ == "__main__":
         )
         print("Prepared" if "--prepare" in args else "Installed", name)
     else:
-        raise SystemExit("Run deploy.py without arguments from the desktop")
+        raise SystemExit(
+            "Usage: deploy.py [--prepare | --keep-releases | --worker NAME | --rollback-worker NAME]"
+        )

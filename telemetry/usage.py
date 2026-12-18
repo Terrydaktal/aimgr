@@ -11,7 +11,7 @@ MIB = 1024**2
 
 def budget_path():
     runtime = Path(os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}"))
-    return runtime / "aimgr-vision-peaks.json"
+    return runtime / "aimgr-worker-peaks.json"
 
 
 def resident(workers, clients, proc=Path("/proc")):

@@ -14,14 +14,49 @@ else:
     import chat_backend
     from adapters import TYPES
 
-# Deployment and client export read the sibling engine checkout. Running
-# services use the bundled registry and never need a development checkout.
-ROOT = Path(os.environ.get("INFERENCE_ROOT", Path(__file__).resolve().parent.parent / "inference")).resolve()
+# Deployment inputs. Installed services use the packaged files only.
+ROOT = Path(__file__).resolve().parent
+
+
+def checkout(variable, name):
+    return Path(os.environ.get(variable, ROOT.parent / name)).expanduser().resolve()
+
+
+def pi_root():
+    if "COHERENCE_PI_CLIENT_ROOT" in os.environ:
+        return checkout("COHERENCE_PI_CLIENT_ROOT", "pi-client")
+    sibling = ROOT.parent / "pi-client"
+    if sibling.is_dir():
+        return sibling
+    return Path.home() / "repos/pi-client"
+
+
 CONFIG = Path.home() / ".config/aimgr/registry.json"
 
 
 def digest(value):
     return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
+
+
+def verify_qwen4_release(profile, drive, unit):
+    """Require the engine's two pinned mounts to agree with Pi before deployment."""
+    release = profile["release"]
+    root = Path(drive) / "llm/qwen"
+    mounts = set(unit.split())
+    for area, filename, target in (
+        ("runtime", "radiance", "/opt/radiance/bin/radiance"),
+        ("services", "radiance.yaml", "/etc/radiance.yaml"),
+    ):
+        source = root / area / "qwen4/releases" / release / filename
+        if f"{source}:{target}:ro" not in mounts:
+            raise ValueError(
+                f"Qwen4 {filename} mount differs from configs/profiles.json release {release}. "
+                "Check the qualified service release and run registry.py --sync-client."
+            )
+
+
+def qualified_unit():
+    return (checkout("QWEN4_ROOT", "qwen4-r9700") / "llm/qwen4/qwen4-radiance.service").read_text()
 
 
 def generate():
@@ -34,15 +69,19 @@ def generate():
     profiles = backend.read_backend_profiles(folder / "profiles.json")["backends"]
     policy = json.loads((folder / "models.json").read_text())
     contract = backend.build_contract(
-        ROOT, policy.pop("pins").__getitem__, profiles=profiles
+        checkout("QWEN38_ROOT", "qwen3.8-r9700"), policy.pop("pins").__getitem__, profiles=profiles
     )
     shared = policy["gpu"]["share_with"]
     if profiles.get(shared, {}).get("adapter") != backend.FLEET_ADAPTER:
         raise ValueError("GPU sharing requires a configured fleet adapter")
     if not re.fullmatch(r"/[a-zA-Z0-9_/-]+", policy["drive"]):
         raise ValueError("Invalid storage root")
-    if policy["shared"] != "shared":
-        raise ValueError("Invalid shared worker location")
+    if "qwen4" in profiles:
+        verify_qwen4_release(
+            profiles["qwen4"],
+            policy["drive"],
+            qualified_unit(),
+        )
     workers = {}
     for name, row in profiles.items():
         legacy = row["adapter"] == backend.LEGACY_ADAPTER
@@ -58,25 +97,30 @@ def generate():
     for name, spec in policy["workers"].items():
         if name in workers or not re.fullmatch("[a-z][a-z0-9-]*", name):
             raise ValueError("Invalid or duplicate worker name")
-        if spec["kind"] == "vision":
+        if spec["kind"] in {"clip", "face", "ocr", "text"}:
             cpu_only = spec.get("cpu_only", False)
             spec.update(
                 device="cpu" if cpu_only else "auto",
                 gpu_policy="cpu" if cpu_only else "opportunistic",
-                adapter="vision",
-                gpu_unit=f"aimgr-vision-gpu@{name}.service",
-                unit=f"aimgr-vision@{name}.service",
+                adapter="python",
+                gpu_unit=f"aimgr-worker-gpu@{name}.service",
+                unit=f"aimgr-worker@{name}.service",
             )
             weights = Path(spec.pop("weights"))
-            storage = spec.pop("storage", name)
+            # Both OCR engines use the same workload directory. Only the
+            # validated kind chooses the parent, never a configurable path.
+            kind = spec["kind"]
+            storage = Path("text") if kind == "text" else Path("images") / kind
             if (
                 weights.is_absolute()
                 or ".." in weights.parts
-                or not re.fullmatch("[a-z][a-z0-9-]*", storage)
+                or "storage" in spec
                 or (not cpu_only and spec["budget_mib"] <= 0)
             ):
-                raise ValueError("Invalid vision configuration")
-            spec["model_dir"] = str(Path(policy["drive"]) / storage / "models" / weights)
+                raise ValueError("Invalid Python worker configuration")
+            spec["model_dir"] = str(
+                Path(policy["drive"]) / storage / "models" / weights
+            )
         workers[name] = spec
     for row in workers.values():
         if row["adapter"] not in TYPES or not 0 < row["port"] <= 65535:
@@ -93,11 +137,12 @@ def generate():
     return {**policy, "profiles": profiles, "contract": contract, "workers": workers}
 
 
-def sync_client():
+def sync_client(pi_source=None):
     """Refresh the compatibility files read by existing standalone clients."""
     folder = Path(__file__).parent / "configs"
-    cfg = generate()
-    launcher = ROOT / "scripts/pi-radiance-launch-helper"
+    generate()  # Validate the model and hardware pins before writing any client file.
+    client = pi_source or pi_root() / "integrations/pi/backend-lifecycle.json"
+    launcher = client.parents[2] / "launchers/radiance/scripts/pi-radiance-launch-helper"
     source = launcher.read_text()
     for key, value in json.loads((folder / "models.json").read_text())["pins"].items():
         if not re.fullmatch("[A-Z_0-9]+", key) or not re.fullmatch(
@@ -112,9 +157,12 @@ def sync_client():
         )
         if count != 1:
             raise ValueError(f"Expected a single {key} declaration")
-    client = ROOT / "integrations/pi/backend-lifecycle.json"
-    if json.loads(client.read_text())["backends"] != cfg["profiles"]:
-        client.write_bytes((folder / "profiles.json").read_bytes())
+    from deploy import replace
+
+    if client.is_symlink():
+        raise ValueError("Refusing to replace linked profile")
+    if client.read_bytes() != (folder / "profiles.json").read_bytes():
+        replace(client, (folder / "profiles.json").read_bytes())
     if source != launcher.read_text():
         launcher.write_text(source)
 

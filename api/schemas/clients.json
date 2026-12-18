@@ -1,0 +1,18 @@
+{
+    "pi": {
+        "GET": ["/v1/chat/health", "/v1/chat/models", "/v1/chat/stats", "/v1/chat/sessions", "/v1/manager/telemetry", "/v1/manager/telemetry/stream"],
+        "POST": ["/v1/chat/resume", "/v1/chat/completions", "/v1/chat/scheduling", "/v1/chat/cache/preview", "/v1/chat/cache/prefetch-snapshot", "/v1/chat/prepare-compaction", "/v1/chat/cache/check-reuse", "/v1/chat/tokenize", "/v1/chat/warm-tool-grammar"]
+    },
+    "iris": {
+        "GET": ["/v1/images/capabilities", "/v1/manager/workers", "/v1/manager/telemetry"],
+        "POST": ["/v1/images/upload", "/v1/images/release", "/v1/images/clip/embed", "/v1/images/face/detect", "/v1/images/ocr/detect", "/v1/images/ocr/recognize", "/v1/text/embed"]
+    },
+    "diarise": {
+        "GET": ["/v1/transcription/capabilities"],
+        "POST": ["/v1/transcription/segments"]
+    },
+    "tgbackman": {
+        "GET": ["/v1/transcription/capabilities"],
+        "POST": ["/v1/transcription/batch", "/v1/transcription/raw"]
+    }
+}

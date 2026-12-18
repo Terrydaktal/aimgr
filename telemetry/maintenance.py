@@ -6,6 +6,9 @@ import re
 import shutil
 import time
 from logging.handlers import RotatingFileHandler
+from pathlib import Path
+
+from worker_layout import directories
 
 LOG = logging.getLogger("aimgr.events")
 
@@ -56,7 +59,7 @@ def releases(parent):
     )
 
 
-def plan(root, config, *, vision_idle, now=None):
+def plan(root, config, *, workers_idle, now=None):
     policy = config["retention"]
     cutoff = (time.time() if now is None else now) - max(
         1, policy["grace_days"]
@@ -78,6 +81,7 @@ def plan(root, config, *, vision_idle, now=None):
         )
 
     result = []
+    referenced = set()
     retained = {"env": set(), "worker": set()}
     retired = {"env": set(), "worker": set()}
     for index, path in enumerate(releases(root / "releases")):
@@ -99,53 +103,61 @@ def plan(root, config, *, vision_idle, now=None):
                 and "profiles" in inventory
                 and "contract" in inventory
             )
+        version = path / "worker-release.json"
+        if not version.exists():
+            # Keep pre-migration releases eligible for rollback.
+            version = path / "vision-release.json"
+        split = path / "worker-releases.json"
         remove = (
             owned
             and index >= keep
             and eligible(path)
-            and (vision_idle or not (path / "vision-release.json").exists())
+            and (workers_idle or not (version.exists() or split.exists()))
         )
         if remove:
             result.append(path)
-        version = path / "vision-release.json"
+        elif split.exists() and workers_idle:
+            for name, ids in json.loads(split.read_text()).items():
+                services, runtime = directories(config["drive"], name)
+                referenced.add(services / "releases" / ids["worker"])
+                referenced.add(runtime / "releases" / ids["env"])
         if version.exists():
             ids = json.loads(version.read_text())
             for field in retained:
                 (retired if remove else retained)[field].add(ids[field])
-    if vision_idle:
-        drive = config["drive"]
-        from pathlib import Path
-
-        paths = [
-            (
-                "env",
-                Path(drive) / config["shared"] / "runtime/vision-rocm/releases",
-                "ready",
-            ),
-            (
-                "worker",
-                Path(drive) / config["shared"] / "services/vision/releases",
-                "worker.py",
-            ),
-        ]
-        for field, parent, marker in paths:
-            protected_versions = {
-                pointer.resolve()
-                for name in ("current", "previous")
-                if (pointer := parent.parent / name).is_symlink()
-            }
+    if workers_idle:
+        drive = Path(config["drive"])
+        # Old manager releases still reference the original combined bundle.
+        for field, parent, marker in (
+            ("env", drive / "shared/runtime/python-workers/releases", "ready"),
+            ("worker", drive / "shared/services/python-workers/releases", "worker.py"),
+        ):
+            pins = {(parent.parent / key).resolve() for key in ("current", "previous")}
             for path in releases(parent):
-                if (
-                    path not in protected_versions
-                    and path.name in retired[field] - retained[field]
-                    and (path / marker).is_file()
-                    and eligible(path)
-                ):
+                if (path not in pins and path.name in retired[field] - retained[field]
+                        and (path / marker).is_file() and eligible(path)):
                     result.append(path)
+
+        # Worker-only updates have no corresponding manager release. Protect
+        # their selected service pairs and every retained service's runtime.
+        for name, spec in config["workers"].items():
+            if spec["adapter"] != "python":
+                continue
+            services, runtime = directories(drive, name)
+            for base, marker in ((services, "environment"), (runtime, "ready")):
+                pins = {(base / key).resolve() for key in ("current", "previous")}
+                for index, path in enumerate(releases(base / "releases")):
+                    if not (path / marker).is_file():
+                        continue
+                    if (path not in pins and path not in referenced and index >= keep
+                            and (path / "build-manifest.json").is_file() and eligible(path)):
+                        result.append(path)
+                    elif base == services:
+                        referenced.add(runtime / "releases" / (path / marker).read_text().strip())
     return result
 
 
-def prune(root, config, *, vision_idle):
-    for path in plan(root, config, vision_idle=vision_idle):
+def prune(root, config, *, workers_idle):
+    for path in plan(root, config, workers_idle=workers_idle):
         shutil.rmtree(path)
         print("Retired aimgr release", path)

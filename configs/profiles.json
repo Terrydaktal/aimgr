@@ -12,7 +12,7 @@
       "provider": "qwen4-r9700",
       "model": "qwen4-35b-a3b-uncensored",
       "contextWindow": 1048576,
-      "release": "structured-previews-a6932808c2e9d8e4",
+      "release": "radiance-2.10.1-dc90f920297f4ff1",
       "modelFile": "models-qwen4-radiance.json",
       "unit": "qwen4-radiance.service",
       "container": "qwen4-radiance",

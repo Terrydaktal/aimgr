@@ -25,17 +25,17 @@ def check_peers(workers, target):
         raise RuntimeError("Unclaimed R9700 memory in use")
 
 
-def gpu_vision(workers):
+def gpu_workers(workers):
     return [
         name
         for name, worker in workers.items()
-        if worker["kind"] == "vision"
+        if worker["adapter"] == "python"
         and host_control.managed_service_state(worker["gpu_unit"], name)["ActiveState"]
         not in chat.STOPPED
     ]
 
 
-def vision_conflict(cfg, target):
+def worker_conflict(cfg, target):
     """Return a reason to defer GPU admission, without disturbing the current owner."""
     workers = cfg["workers"]
     worker = workers[target]
@@ -48,7 +48,7 @@ def vision_conflict(cfg, target):
             return f"{name} owns the R9700"
     share = cfg["gpu"]["share_with"]
     qwen = service(workers[share])
-    peers = [n for n in gpu_vision(workers) if n != target]
+    peers = [n for n in gpu_workers(workers) if n != target]
     if qwen["ActiveState"] not in chat.STOPPED:
         adapter = chat.FleetBackend(share, cfg["profiles"][share], host_control)
         try:
@@ -69,7 +69,21 @@ def vision_conflict(cfg, target):
 
     # Account for each peer's remaining budget, including workers still loading.
     # Never spend the last 3 GiB while the chat engine can grow its cache.
-    limits = budgets(workers, read_peaks(workers, budget_path()))
+    peaks = read_peaks(workers, budget_path())
+    try:
+        from worker_layout import selected
+
+        release, _ = selected(cfg["drive"], target)
+        row = json.loads(budget_path().read_text()).get(target, {})
+        if release.name == row.get("build"):
+            measured = row.get("shapes", {}).get(row.get("profile"))
+            if type(measured) is int and measured > 0:
+                peaks[target] = measured
+        else:
+            peaks.pop(target, None)
+    except (OSError, ValueError, AttributeError, KeyError, RuntimeError):
+        pass
+    limits = budgets(workers, peaks)
     remaining = cfg["gpu"]["headroom_mib"] + limits[target]
     for name in peers:
         other = workers[name]
@@ -101,7 +115,7 @@ def start_conflict(workers, target):
     """Allow reattaching to the current owner, never evict a GPU peer here."""
     if service(workers[target])["ActiveState"] not in chat.STOPPED:
         return None
-    active = gpu_vision(workers)
+    active = gpu_workers(workers)
     if active:
         return active[0] + "-active"
     for name, worker in workers.items():
