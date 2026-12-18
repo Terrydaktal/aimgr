@@ -15,6 +15,10 @@ import time
 from pathlib import Path
 
 from qwen_r9700_lab import radiance_cache_audit as audit
+from telemetry import storage
+
+from . import deployment
+from .remote import payload
 from qwen_r9700_lab import radiance_memory as memory
 
 from .usage import VLLM_HELP as HELP
@@ -377,6 +381,8 @@ def collect(args, *, metadata_ready=None):
         result = audit.scan(
             args.cache_root, abi=args.abi, stale_after=args.stale_after, verify=args.verify
         )
+        root = Path(args.cache_root).expanduser().absolute()
+        result.update(deployment.audit_metadata(root, storage))
     else:
         remote = [
             "python3",
@@ -402,7 +408,12 @@ def collect(args, *, metadata_ready=None):
                 args.host,
                 shlex.join(remote),
             ],
-            input=Path(audit.__file__).read_text(),
+            input=payload(
+                (audit, deployment, storage),
+                "from functools import partial\n"
+                "metadata = partial(package.deployment.audit_metadata, storage=package.storage)\n"
+                "raise SystemExit(package.radiance_cache_audit.main(metadata))\n",
+            ),
             text=True,
             capture_output=True,
             check=False,

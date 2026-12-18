@@ -5,7 +5,6 @@ import curses
 import functools
 import hashlib
 import http.client
-import inspect
 import json
 import os
 import socket
@@ -19,6 +18,10 @@ from pathlib import Path
 
 from qwen_r9700_lab import kv_cache_store as store
 
+from telemetry import storage
+
+from . import deployment
+from .remote import payload
 from . import kv_cache_index as index
 from . import kv_cache_opsec as opsec
 from . import radiance_cache_cli as legacy
@@ -125,9 +128,13 @@ def local_metadata(roots, data):
             }
 
 
+def probe_source():
+    return payload((store, deployment), "package.deployment.main()\n")
+
+
 def native_disk(host):
     if host == "local":
-        return store.deployed_store()
+        return deployment.deployed_store()
     proc = subprocess.run(
         [
             "ssh",
@@ -139,7 +146,7 @@ def native_disk(host):
             "ai",
             "python3 -",
         ],
-        input=Path(store.__file__).read_text(),
+        input=probe_source(),
         capture_output=True,
         text=True,
         timeout=12,
@@ -282,7 +289,7 @@ def revisions(host, models):
     if not models:
         return {}
     if host == "local":
-        return store.revisions(models, legacy.DEFAULT_ROOT)
+        return deployment.revisions(models, legacy.DEFAULT_ROOT)
     try:
         result = subprocess.run(
             [
@@ -299,7 +306,7 @@ def revisions(host, models):
                 ",".join(models),
                 legacy.DEFAULT_ROOT,
             ],
-            input=Path(store.__file__).read_text(),
+            input=probe_source(),
             text=True,
             timeout=5,
             capture_output=True,
@@ -313,15 +320,11 @@ def revisions(host, models):
 def drive_probe(host):
     """Refresh the shared NVMe counters even when neither snapshot tree changed."""
     if host == "local":
-        return legacy.audit.drive_health(Path(legacy.DEFAULT_ROOT))
-    script = "\n".join(
-        (
-            "import json, shutil, subprocess, time",
-            "from pathlib import Path",
-            inspect.getsource(legacy.audit.command_json),
-            inspect.getsource(legacy.audit.drive_health),
-            f"print(json.dumps(drive_health(Path({legacy.DEFAULT_ROOT!r}))))",
-        )
+        return storage.drive_health(Path(legacy.DEFAULT_ROOT))
+    script = payload(
+        (storage,),
+        "from pathlib import Path\n"
+        f"print(json.dumps(package.storage.drive_health(Path({legacy.DEFAULT_ROOT!r}))))\n",
     )
     try:
         result = subprocess.run(
@@ -463,7 +466,7 @@ def collect_disk(args, *, progress=None, **_):
     return data
 
 
-get = store.get
+get = deployment.get
 
 
 def pi_previews():
@@ -569,7 +572,7 @@ def apply_preview(row, session, model, sample):
 def collect_live(args, **_):
     result = {"errors": [], "states": {}, "observed_at": time.time()}
     try:
-        sample = get("/v1/telemetry?detail=workers")
+        sample = get("/v1/manager/telemetry?detail=workers")
         if sample.get("schema") != "urn:aimgr:telemetry:v1":
             raise ValueError("Unrecognised aimgr telemetry")
         hardware = sample.get("hardware")
@@ -597,7 +600,7 @@ def collect_live(args, **_):
                     )
                     and live.count(v)
                 }
-            inventory = get("/sessions")
+            inventory = get("/v1/chat/sessions")
             result["cache_revision"] = inventory.get("cache_revision")
             sessions = inventory.get("sessions")
             if not isinstance(sessions, list) or not all(
@@ -615,7 +618,7 @@ def collect_live(args, **_):
                 )
                 or native["state"] == "generating"
             ):
-                requests = get("/stats").get("requests")
+                requests = get("/v1/chat/stats").get("requests")
                 if isinstance(requests, list):
                     result["requests"] = [r for r in requests if isinstance(r, dict)]
     except (*ERRORS, KeyError, TypeError) as error:
@@ -1525,24 +1528,14 @@ def maintenance_remote(module, options):
     # Run the same modules as the local path. No installation on the AI host,
     # shell interpolation of chat metadata or dependency on the serving build.
     from qwen_r9700_lab import kv_cache_clean as clean
-    from qwen_r9700_lab import kv_snapshot
+    from qwen_r9700_lab import kv_snapshot, radiance_cache_telemetry
 
-    sources = {
-        m.__name__.split(".")[-1]: Path(m.__file__).read_text()
-        for m in (store, clean.cache, clean, kv_snapshot)
-    }
-    script = """import json, sys, types
-package = types.ModuleType("maintenance")
-package.__path__ = []
-sys.modules[package.__name__] = package
-for name, text in SOURCES.items():
-    module = types.ModuleType("maintenance." + name)
-    module.__package__ = package.__name__
-    sys.modules[module.__name__] = module
-    setattr(package, name, module)
-    exec(compile(text, name + ".py", "exec"), vars(module))
-print(json.dumps(getattr(package,MODULE).run(*OPTIONS)))
-"""
+    if module not in ("kv_cache_clean", "kv_snapshot"):
+        raise ValueError("Unknown cache operation")
+    script = payload(
+        (store, deployment, radiance_cache_telemetry, clean.cache, clean, kv_snapshot),
+        f"print(json.dumps(package.{module}.run(*{options!r}, host=package.deployment)))\n",
+    )
     proc = subprocess.run(
         [
             "ssh",
@@ -1554,8 +1547,7 @@ print(json.dumps(getattr(package,MODULE).run(*OPTIONS)))
             "ai",
             "python3 -",
         ],
-        input=f"SOURCES = {sources!r}\nMODULE = {module!r}\nOPTIONS = {options!r}\n"
-        + script,
+        input=script,
         text=True,
         capture_output=True,
         timeout=900 if module == "kv_snapshot" else 90,
@@ -1572,7 +1564,7 @@ def clean_command(args, categories):
     try:
         protected = clean_protection(list(project_roots()))
         if args.host == "local":
-            report = clean.run(categories, protected, args.apply)
+            report = clean.run(categories, protected, args.apply, host=deployment)
         else:
             report = clean_remote(categories, protected, args.apply)
     except ERRORS as error:
@@ -1688,7 +1680,7 @@ def main(argv=None, *, prog="kv-cache"):
         options = (model, args.command, args.selector, args.apply)
         try:
             result = (
-                kv_snapshot.run(*options)
+                kv_snapshot.run(*options, host=deployment)
                 if args.host == "local"
                 else maintenance_remote("kv_snapshot", options)
             )
