@@ -1,18 +1,1 @@
-[Unit]
-Description=aimgr inference gateway and model manager
-After=network.target
-
-[Service]
-Type=exec
-WorkingDirectory=%h/.local/share/aimgr/current
-ExecStart=%h/.local/share/aimgr/current/.venv/bin/python gateway.py
-RuntimeDirectory=aimgr
-RuntimeDirectoryMode=0700
-UMask=0077
-Environment=PYTHONDONTWRITEBYTECODE=1
-Restart=on-failure
-RestartSec=3
-TimeoutStopSec=40min
-
-[Install]
-WantedBy=default.target
+systemd/aimgr.service

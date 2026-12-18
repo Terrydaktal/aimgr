@@ -1,16 +1,1 @@
-[Unit]
-Description=Qwen3.8 Radiance snapshot worker
-RefuseManualStop=yes
-ConditionPathIsMountPoint=@DRIVE@
-
-[Service]
-Type=exec
-Restart=no
-UMask=0077
-Environment=PYTHONDONTWRITEBYTECODE=1
-WorkingDirectory=@DIRECTORY@
-ExecStartPre=/usr/bin/python3 %h/.local/share/aimgr/current/lifecycle.py guard @LEGACY@
-ExecStart=@LAUNCHER@
-ExecStop=/usr/bin/python3 %h/.local/share/aimgr/current/lifecycle.py shutdown @LEGACY@
-TimeoutStopSec=infinity
-SendSIGKILL=no
+systemd/qwen38-radiance.service

@@ -1,0 +1,15 @@
+[Unit]
+Description=aimgr loopback API over SSH
+After=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=exec
+RuntimeDirectory=aimgr-tunnel
+RuntimeDirectoryMode=0700
+ExecStart=/usr/bin/ssh -NT -o BatchMode=yes -o StrictHostKeyChecking=yes -o ExitOnForwardFailure=yes -M -S %t/aimgr-tunnel/ssh -o ConnectTimeout=5 -o ServerAliveInterval=10 -o ServerAliveCountMax=3 -L 127.0.0.1:18000:127.0.0.1:18000 ai
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=default.target
