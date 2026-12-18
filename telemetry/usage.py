@@ -47,7 +47,7 @@ class Usage:
         self.vram = {}
         self.observed = 0
         self.stamp = time.monotonic()
-        self.busy = None
+        self.busy = self.power = None
         self.sampled = 0
 
     def advance(self):
@@ -61,6 +61,14 @@ class Usage:
             row = self.rows[key]
             part = dt * count / total
             row["gpu_slot_seconds"] += part
+            if (
+                isinstance(self.power, (float, int))
+                and 0 <= self.power < 2000
+                and now - self.sampled < 2.5
+            ):
+                row["estimated_wh"] = (
+                    row.get("estimated_wh", 0) + part * self.power / 3600
+                )
             if self.busy is not None and now - self.sampled < 2.5:
                 row["estimated_gpu_busy_seconds"] += part * self.busy / 100
                 row["sampled_seconds"] += part
@@ -71,6 +79,7 @@ class Usage:
 
     def sample(self, hardware, vram):
         self.advance()
+        self.power = (hardware or {}).get("socket_power_w")
         self.busy = (hardware or {}).get("utilization_percent")
         self.sampled = time.monotonic()
         if vram is not None:
@@ -113,6 +122,21 @@ class Usage:
                     del self.active[key]
             else:
                 row["cpu_request_seconds"] += time.monotonic() - start
+
+    def rates(self, worker, sample):
+        # Engine counters are shared by all concurrent chat requests.
+        for field in ("prefill_tps", "decode_tps", "draft_accept", "prefix_hit_rate"):
+            if field == "draft_accept" and not (sample or {}).get("decode_tps"):
+                continue
+            rate = (sample or {}).get(field)
+            if type(rate) in (float, int) and (
+                0 <= rate <= 1
+                if field in ("draft_accept", "prefix_hit_rate")
+                else 0 < rate < 1e9
+            ):
+                row = self.rows.setdefault((worker, "engine"), {})
+                row[field + "_sum"] = row.get(field + "_sum", 0) + rate
+                row[field + "_samples"] = row.get(field + "_samples", 0) + 1
 
     def report(self, names):
         self.advance()
