@@ -331,7 +331,7 @@ The manager owns the hardware sampler and its tests. The cache probe lives in `s
 
 Pi can live alongside these checkouts or in `~/repos/pi-client`. Its launcher code is in `launchers/radiance/`. Whisper remains in `transcription-server`.
 
-Run `python3 tools/link_workspace.py` from aimgr to connect a new Pi checkout to both engines and the host helpers. The manager's source deployer reads each worker from its own repository. You can override the default sibling directories with `IMAGE_INFERENCE_ROOT`, `TEXT_INFERENCE_ROOT`, `QWEN38_ROOT`, `QWEN4_ROOT` and `COHERENCE_PI_CLIENT_ROOT`.
+Use `python3 registry.py --sync-client` to export qualified release pins to a Pi checkout. Run `python3 tools/link_workspace.py` only for integration tests and engine development. The manager's source deployer reads each worker from its own repository. You can override the default sibling directories with `IMAGE_INFERENCE_ROOT`, `TEXT_INFERENCE_ROOT`, `QWEN38_ROOT`, `QWEN4_ROOT` and `COHERENCE_PI_CLIENT_ROOT`.
 
 For the historical integration suite only, use `python3 tools/link_workspace.py --legacy`. This creates the combined `inference/` view. Existing lab installations retain that view. See [verification](verification/README.md).
 

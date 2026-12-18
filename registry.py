@@ -137,14 +137,28 @@ def generate():
     return {**policy, "profiles": profiles, "contract": contract, "workers": workers}
 
 
+def client_release(config):
+    """Pin server artefacts independently of the client-selected fleet."""
+    pins = dict(config["contract"])
+    del pins["managed_services"], pins["legacy_label"]
+    manifest = {"schema": "urn:aimgr:release:v1", "qwen38": pins}
+    return (json.dumps(manifest, indent=2, sort_keys=True) + "\n").encode()
+
+
 def sync_client(pi_source=None):
     """Refresh the compatibility files read by existing standalone clients."""
     folder = Path(__file__).parent / "configs"
-    generate()  # Validate the model and hardware pins before writing any client file.
+    release = client_release(generate())
     client = pi_source or pi_root() / "integrations/pi/backend-lifecycle.json"
     launcher = client.parents[2] / "launchers/radiance/scripts/pi-radiance-launch-helper"
     source = launcher.read_text()
-    for key, value in json.loads((folder / "models.json").read_text())["pins"].items():
+    pins = json.loads((folder / "models.json").read_text())["pins"]
+    manifest = launcher.parents[1] / "client/aimgr-v1.json"
+    if "readonly CLIENT_PINS_SHA256=" in source:
+        if manifest.is_symlink() or manifest.parent.is_symlink():
+            raise ValueError("Refusing to replace linked release manifest")
+        pins["CLIENT_PINS_SHA256"] = hashlib.sha256(release).hexdigest()
+    for key, value in pins.items():
         if not re.fullmatch("[A-Z_0-9]+", key) or not re.fullmatch(
             "[a-zA-Z0-9_./@-]+", value
         ):
@@ -163,6 +177,8 @@ def sync_client(pi_source=None):
         raise ValueError("Refusing to replace linked profile")
     if client.read_bytes() != (folder / "profiles.json").read_bytes():
         replace(client, (folder / "profiles.json").read_bytes())
+    if "CLIENT_PINS_SHA256" in pins and (not manifest.exists() or manifest.read_bytes() != release):
+        replace(manifest, release)
     if source != launcher.read_text():
         launcher.write_text(source)
 

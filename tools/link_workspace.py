@@ -84,7 +84,7 @@ def rules(exclude, paths, check):
 
 
 def launcher_links(locations):
-    """Pi needs its engine sources and the manager's helpers, with no test archive."""
+    """Optional links for engine verification and legacy direct worker probes."""
     launcher = Path("launchers/radiance")
     for local, source, remote in (
         ("src", "aimgr", "src"),

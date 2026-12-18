@@ -191,3 +191,28 @@ def test_exclusive_start_and_idle_only_attach(monkeypatch):
         assert not manager.draining
 
     asyncio.run(asyncio.wait_for(scenario(), 3))
+
+
+def test_pi_release_export_and_pin_refresh(tmp_path, monkeypatch):
+    import hashlib
+    import registry
+
+    # A client release is independent of the particular installed systemd fleet.
+    values = {"legacy_label": "test", "managed_services": [{"unit": "fixture"}], "model": "test"}
+    monkeypatch.setattr(registry, "generate", lambda: {"contract": values})
+    client = tmp_path / "integrations/pi/backend-lifecycle.json"
+    client.parent.mkdir(parents=True)
+    client.write_text("{}")
+    launcher = tmp_path / "launchers/radiance/scripts/pi-radiance-launch-helper"
+    launcher.parent.mkdir(parents=True)
+    keys = json.loads((registry.ROOT / "configs/models.json").read_text())["pins"]
+    launcher.write_text("".join(f"readonly {name}=old\n" for name in [*keys, "CLIENT_PINS_SHA256"]))
+    registry.sync_client(client)
+    manifest = launcher.parents[1] / "client/aimgr-v1.json"
+    assert json.loads(manifest.read_bytes()) == {"schema": "urn:aimgr:release:v1", "qwen38": {"model": "test"}}
+    expected = hashlib.sha256(manifest.read_bytes()).hexdigest()
+    assert f"readonly CLIENT_PINS_SHA256={expected}" in launcher.read_text()
+    assert "managed_services" in values
+    stamp = manifest.stat().st_mtime_ns
+    registry.sync_client(client)
+    assert manifest.stat().st_mtime_ns == stamp

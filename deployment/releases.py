@@ -77,6 +77,7 @@ def transaction(name, rollback, prepare):
         launcher_root = files["pi-source"].parents[2] / "launchers/radiance"
         profile = files["pi-installed"].parents[2]
         installer = launcher_root / "scripts/install-pi-client-profile"
+        client_pins = launcher_root / "client/aimgr-v1.json"
         before = remote_build()
         current = profile.resolve(strict=True)
         snapshot = Snapshot(
@@ -84,6 +85,7 @@ def transaction(name, rollback, prepare):
                 files["pi-source"],
                 profile,
                 launcher_root / "scripts/pi-radiance-launch-helper",
+                client_pins,
                 RECEIPT,
             ]
         )
@@ -127,7 +129,12 @@ def transaction(name, rollback, prepare):
             sync_client(files["pi-source"])
             if rollback:
                 deploy.link(profile, prior.relative_to(profile.parent))
-            elif files["pi-installed"].read_bytes() != files["manifest"].read_bytes():
+            elif files["pi-installed"].read_bytes() != files["manifest"].read_bytes() or (
+                client_pins.exists() and (
+                    not (current / "client/aimgr-v1.json").is_file()
+                    or (current / "client/aimgr-v1.json").read_bytes() != client_pins.read_bytes()
+                )
+            ):
                 subprocess.run(
                     [
                         installer,
