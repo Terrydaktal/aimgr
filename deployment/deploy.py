@@ -73,7 +73,10 @@ def worker_files(root, config, only=None):
         sources = {}
         for filename in manifest["common"]:
             path = src / filename
-            if path.resolve(strict=True) != root.resolve() / "runtime/python-workers" / filename:
+            if (
+                path.resolve(strict=True)
+                != root.resolve() / "runtime/python-workers" / filename
+            ):
                 raise ValueError(f"Unsafe shared worker source: {filename}")
             sources[filename] = path.read_bytes()
         path = model_source(root, name, model)
@@ -183,7 +186,9 @@ def bundle():
     files["qualified/qwen4-radiance.service"] = (
         checkout("QWEN4_ROOT", "qwen4-r9700") / "llm/qwen4/qwen4-radiance.service"
     ).read_bytes()
-    files["qualified/native.sha256"] = (checkout("QWEN4_ROOT", "qwen4-r9700") / "llm/qwen4/native.sha256").read_bytes()
+    files["qualified/native.sha256"] = (
+        checkout("QWEN4_ROOT", "qwen4-r9700") / "llm/qwen4/native.sha256"
+    ).read_bytes()
     files["profiles.json"] = (HERE / "configs/profiles.json").read_bytes()
     files["radiance_backend.py"] = (
         ROOT / "src/qwen_r9700_lab/radiance_backend.py"
@@ -525,7 +530,10 @@ def install(*, prepare=False, keep_releases=False):
     profile = config["profiles"]["qwen4"]
     root4 = drive / "llm/qwen"
     version = profile["release"]
-    if (units / profile["unit"]).read_bytes() != (
+    # A candidate can be staged before switching a live unit. Activation
+    # still requires the exact installed service definition.
+    service_dir = root4 / "services/qwen4/releases" / version if prepare else units
+    if (service_dir / profile["unit"]).read_bytes() != (
         HERE / "qualified/qwen4-radiance.service"
     ).read_bytes():
         raise RuntimeError(

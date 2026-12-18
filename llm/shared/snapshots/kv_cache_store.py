@@ -27,6 +27,9 @@ def snapshot_path(command, model):
 # Qualified RKVJ1 fingerprint from qwen4-draft-window-disk-20261210.
 # Tie it to the deployment independently of the store being inspected.
 QUALIFIED = {
+    # Explicit parking returns spare device pages to the driver. This build
+    # reproduced the previous text and tool IDs from both disk continuations.
+    "cd7ca8e55dff68877cdf65510011d1acc26efa8ca58e2032b90b948142e9435b": "06cf94baf2b056ccbf1038c7daa17f7616fc304173060ddf07ff84e9a8e81e65",
     # radiance-2.10.1-dc90f920297f4ff1, verified with two independent disk continuations.
     "834007ff8760fd01f66dc8a1a619b070f2aa74596137ecff15450bc6bbb87fa2": "06cf94baf2b056ccbf1038c7daa17f7616fc304173060ddf07ff84e9a8e81e65",
     # chat-traffic-52138b656ef4620a adds counters to the v1 SQLite store.
