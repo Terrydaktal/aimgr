@@ -1,0 +1,63 @@
+name: aimgr integration
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+
+jobs:
+  manager:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: aimgr
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: Terrydaktal/qwen3.8-r9700
+          ref: ${{ vars.QWEN38_REVISION || 'main' }}
+          path: qwen3.8-r9700
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: Terrydaktal/qwen4-r9700
+          ref: ${{ vars.QWEN4_REVISION || 'main' }}
+          path: qwen4-r9700
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: Terrydaktal/image-inference
+          ref: ${{ vars.IMAGE_INFERENCE_REVISION || 'main' }}
+          path: image-inference
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: Terrydaktal/text-inference
+          ref: ${{ vars.TEXT_INFERENCE_REVISION || 'main' }}
+          path: text-inference
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: Terrydaktal/pi-client
+          ref: ${{ vars.PI_CLIENT_REVISION || 'main' }}
+          token: ${{ github.event_name != 'pull_request' && secrets.PI_CLIENT_READ_TOKEN || github.token }}
+          path: pi-client
+          persist-credentials: false
+      - name: Connect engine and launcher integration paths
+        working-directory: ${{ github.workspace }}
+        run: python3 aimgr/tools/link_workspace.py --legacy
+      - uses: astral-sh/setup-uv@v6
+      - name: Check the gateway, worker adapters, scheduler and telemetry
+        working-directory: aimgr
+        run: |
+          set -euo pipefail
+          test -f src/qwen_r9700_lab/radiance_backend.py
+          test -f runtime/python-workers/sources.json
+          test -f ../pi-client/integrations/pi/backend-lifecycle.json
+          test -f worker_layout.py
+          git rev-parse HEAD
+          uv run --frozen --python 3.12 python -m pytest -q -rs
