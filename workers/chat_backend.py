@@ -73,10 +73,12 @@ def command(*args, timeout=5):
 
 
 def wait_for(check, deadline, message):
+    delay = 0.05
     while time.monotonic() < deadline:
         if check():
             return
-        time.sleep(0.5)
+        time.sleep(min(delay, max(0, deadline - time.monotonic())))
+        delay = min(0.5, delay * 2)
     raise TimeoutError(message)
 
 

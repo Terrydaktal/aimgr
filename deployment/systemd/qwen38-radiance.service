@@ -8,6 +8,7 @@ Type=exec
 Restart=no
 UMask=0077
 Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=CONTAINERS_CONF_OVERRIDE=%h/.local/share/aimgr/current/qwen38-containers.conf
 WorkingDirectory=@DIRECTORY@
 ExecStartPre=/usr/bin/python3 %h/.local/share/aimgr/current/lifecycle.py guard @LEGACY@
 ExecStart=@LAUNCHER@

@@ -306,7 +306,12 @@ class ManagedOperation:
             "updated_at": now,
         }
         if changes.get("id") and changes["id"] != previous.get("id"):
-            value.update(started_at=now, finished_at=None)
+            value.update(started_at=now, finished_at=None, stages=[])
+        if changes.get("stage") and (changes["stage"] != previous.get("stage") or value.get("started_at")==now):
+            stage = changes["stage"].split(" (",1)[0][:80]
+            stages = value.get("stages",[])
+            if not stages or stages[-1]["stage"]!=stage:
+                value["stages"] = stages[-15:]+[dict(stage=stage, at_ms=max(0,round(1000*(now-value.get("started_at",now)))))]
         if changes.get("status") in ("complete", "failed"):
             value["finished_at"] = now
         descriptor, name = tempfile.mkstemp(dir=self.directory, prefix=".operation-")
@@ -489,7 +494,7 @@ class RadianceOperation(ManagedOperation):
                 raise RuntimeError(
                     "backend startup failed; see the recorded startup log on the host"
                 )
-            time.sleep(1)
+            time.sleep(0.4 if row and row["State"].get("Running") else 1)
         raise TimeoutError("backend startup is still pending; use /backend status")
 
     def same_instance(self, row):

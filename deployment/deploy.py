@@ -187,6 +187,17 @@ def bundle():
         checkout("QWEN38_ROOT", "qwen3.8-r9700")
         / "src/qwen_r9700_lab/radiance_cache_audit.py"
     ).read_bytes()
+    # These optional compiler caches used to disappear on every podman --rm.
+    # Namespace them by both the immutable engine image and snapshot release.
+    # A new peer (e.g. Qwen4) does not change this compiler ABI.
+    engine = {k: config["contract"][k] for k in ("image", "runtime_abi", "files")}
+    identity = hashlib.sha256(json.dumps(engine, sort_keys=True).encode()).hexdigest()[
+        :24
+    ]
+    cache = f"/cache/runtime/aimgr-{identity}"
+    files["qwen38-containers.conf"] = (
+        f'[containers]\nenv=["TVM_FFI_CACHE_DIR={cache}/tvm-ffi","AMD_COMGR_CACHE_DIR={cache}/comgr"]\n'
+    ).encode()
     launcher = config["contract"]["launcher"]
     files[config["legacy_unit"]] = (
         files[config["legacy_unit"]]
