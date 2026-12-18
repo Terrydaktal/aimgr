@@ -100,6 +100,7 @@ def upstream(path):
 def routes(workers):
     """Yield each enabled public method/path and its compatibility aliases."""
     get = {
+        *EXTRA_GET,
         *READ,
         AUDIO_CAPABILITIES,
         MANAGER_HEALTH,
@@ -112,6 +113,7 @@ def routes(workers):
         IMAGES + "capabilities",
     }
     post = {
+        *EXTRA_POST,
         *WORKER_ACTIONS,
         *CHAT,
         *LEGACY,
@@ -133,3 +135,35 @@ def routes(workers):
         for alias, target in ALIASES.items():
             if target in paths:
                 yield method, alias
+
+
+# Extensions to the public contract. Parameterised paths are registered once.
+MANAGEMENT = "/v1/manager/"
+EXTRA_GET = {
+    MANAGEMENT + route
+    for route in (
+        "capabilities",
+        "models",
+        "models/{model}",
+        "jobs",
+        "jobs/{job}",
+        "scheduling/policy",
+        "scheduling/queue",
+        "scheduling/reservations",
+        "telemetry/history",
+        "events",
+        "openapi.json",
+    )
+} | {"/v1/text/capabilities", "/v1/chat/cache/snapshots", "/v1/chat/cache/statistics"}
+EXTRA_POST = {
+    MANAGEMENT + "jobs/{job}/cancel",
+    MANAGEMENT + "scheduling/reservations",
+    MANAGEMENT + "scheduling/reservations/{token}/release",
+    "/v1/chat/cache/flush",
+}
+
+
+def public_routes(workers):
+    return sorted(
+        (method, path) for method, path in routes(workers) if path not in ALIASES
+    )

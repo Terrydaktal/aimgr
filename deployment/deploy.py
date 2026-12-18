@@ -180,6 +180,9 @@ def bundle():
         files[name] = (HERE / source / name).read_bytes()
     for module in (
         "api/gateway_errors.py",
+        "api/contracts.py",
+        "api/handlers/management.py",
+        "api/handlers/cache_api.py",
         "models/catalog.py",
         "workers/unit_state.py",
         "workers/parking.py",

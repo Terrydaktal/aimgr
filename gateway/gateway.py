@@ -9,6 +9,8 @@ import time
 from pathlib import Path
 
 import aiohttp
+from management import Events, metadata
+from unit_state import UnitState
 from policy import profile, seconds
 from proxy import Router
 from streaming import Streaming, headers
@@ -120,6 +122,8 @@ class Manager(Router, Streaming):
         self.blocked = set()
         self.jobs = set()
         self.started = time.monotonic()
+        self.events = Events()
+        self.units = UnitState(self)
         self.chat_buffered = 0
         self.scheduler = Scheduler(self)
         self.frames = FrameCache()
@@ -168,7 +172,12 @@ class Manager(Router, Streaming):
         ):
             return error("Unsupported encoding", 400)
         path = canonical(request.path)
-        if path.startswith(WORKERS + "/") or (path == WORKERS and "view" in request.query):
+        extra = await metadata(self, request, error)
+        if extra is not None:
+            return extra
+        if path.startswith(WORKERS + "/") or (
+            path == WORKERS and "view" in request.query
+        ):
             return await self.worker_control(request)
         if path in FRAME_ACTIONS:
             return await self.frames.handle(request, self.workers, FRAME_ACTIONS[path])
@@ -210,6 +219,9 @@ class Manager(Router, Streaming):
                     "api": 1,
                     "worker_control": True,
                     "build": HERE.name,
+                    "unit_status": "dbus"
+                    if self.units.bus and self.units.bus.connected
+                    else "systemctl",
                     "uptime_seconds": int(time.monotonic() - self.started),
                 },
                 headers={"Cache-Control": "no-store"},
@@ -290,7 +302,17 @@ class Manager(Router, Streaming):
                     priority="interactive" if path in CHAT else profile(request),
                     prepare=round((time.monotonic() - preparation) * 1000),
                 )
-                response = await self.dispatch(request, path, name, body)
+                self.events.publish("queued", worker=name, job=job["id"])
+                try:
+                    response = await self.dispatch(request, path, name, body)
+                except asyncio.CancelledError:
+                    if not job.get("cancel_requested"):
+                        raise
+                    job["outcome"] = "cancelled"
+                    return error("Queued operation cancelled", 409)
+                finally:
+                    self.events.publish("finished", worker=name, job=job["id"])
+                    self.scheduler.notify()
                 job.setdefault(
                     "outcome",
                     "success" if response.status < 400 else f"http_{response.status}",
@@ -332,8 +354,12 @@ class Manager(Router, Streaming):
                 elif name and view == "control":
                     req = {"action": "status", "target": name}
                 elif name == self.legacy and view == "legacy":
-                    req = {"action": "legacy", "target": name, "operation": "status",
-                           "contract": request.query.get("contract")}
+                    req = {
+                        "action": "legacy",
+                        "target": name,
+                        "operation": "status",
+                        "contract": request.query.get("contract"),
+                    }
                 else:
                     raise ValueError("Unknown worker view")
             else:
@@ -357,10 +383,15 @@ class Manager(Router, Streaming):
             task.add_done_callback(self._control_done)
             result = await asyncio.shield(task)
         except (ValueError, RecursionError) as exc:
-            return web.json_response({"code": 2, "error": str(exc)[:256]}, status=400, headers=no_store)
+            return web.json_response(
+                {"code": 2, "error": str(exc)[:256]}, status=400, headers=no_store
+            )
         except (RuntimeError, OSError):
-            return web.json_response({"code": 2, "error": "Worker control unavailable"},
-                                     status=503, headers=no_store)
+            return web.json_response(
+                {"code": 2, "error": "Worker control unavailable"},
+                status=503,
+                headers=no_store,
+            )
         status = {0: 200, 75: 409, 76: 409}.get(result["code"], 503)
         return web.json_response(result, status=status, headers=no_store)
 
@@ -538,7 +569,7 @@ class Manager(Router, Streaming):
         return None
 
     async def status_read(self, name):
-        return await self.inspect(name)
+        return await self.units.read(name, self.inspect)
 
     async def inspect(self, name):
         worker = self.workers[name]
@@ -738,12 +769,16 @@ class Manager(Router, Streaming):
             return {"code": 75, "error": "GPU handover in progress"}
         if action == "drain":
             self.draining.add(name)
+            self.units.invalidate(name)
+            self.events.publish("draining", worker=name)
             return {
                 "code": 0,
                 "report": {"draining": name, "active": self.metrics[name]["active"]},
             }
         if action == "resume":
             self.draining.discard(name)
+            self.units.invalidate(name)
+            self.events.publish("resumed", worker=name)
             return {"code": 0, "report": {"resumed": name}}
         op = req["operation"] if action == "legacy" else action
         starting = promotion or op in ("start", "load", "handoff")
@@ -779,6 +814,9 @@ class Manager(Router, Streaming):
         self.transition[name] = (
             "loading" if starting else "draining" if op == "flush" else "unloading"
         )
+        self.events.publish("transition", worker=name, action=action)
+        for n in affected:
+            self.units.invalidate(n)
         if not starting:
             self.blocked.add(name)
         elif not req.get("if_free") and action != "legacy":
@@ -844,6 +882,13 @@ class Manager(Router, Streaming):
             self.blocked.difference_update(affected)
             for n in affected:
                 self.transition.pop(n, None)
+                self.units.invalidate(n)
+            self.events.publish(
+                "transition_end",
+                worker=name,
+                action=action,
+                code=result.get("code") if "result" in locals() else 2,
+            )
 
     async def check_promotion(self, name, result):
         """Keep admission closed until a new GPU worker is healthy or CPU is restored."""
@@ -888,6 +933,8 @@ class Manager(Router, Streaming):
 
     async def resources(self, app):
         stop = asyncio.Event()
+        if self.cfg.get("watch_systemd"):
+            await self.units.connect()
         reaper = asyncio.create_task(self.scheduler.reaper(stop))
         async with aiohttp.ClientSession(
             auto_decompress=False,
@@ -898,6 +945,7 @@ class Manager(Router, Streaming):
             try:
                 yield
             finally:
+                self.units.close()
                 stop.set()
                 await reaper
                 await self.scheduler.residency.save(force=True)
@@ -910,6 +958,7 @@ class Manager(Router, Streaming):
         app.cleanup_ctx.append(self.resources)
         app.cleanup_ctx.append(self.telemetry.lifecycle)
         app.on_shutdown.append(self.telemetry.shutdown)
+        app.on_shutdown.append(self.events.shutdown)
         for method, path in routes(self.workers):
             app.router.add_route(method, path, self.proxy)
         return app
