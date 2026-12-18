@@ -40,7 +40,21 @@ async def exercise():
             },
         })
         async with TestServer(manager.app()) as server:
+            status = server.make_url("/v1/manager/scheduling")
             manager.scheduler.switch.parked = "qwen38"
+            manager.scheduler.switch.pending = 1
+            manager.metrics["qwen4"]["queued"] = 3
+            async with http.get(status) as resp:
+                assert resp.status == 200 and resp.headers["Cache-Control"] == "no-store"
+                state = await resp.json()
+                assert state["schema"] == "urn:aimgr:scheduling:v1"
+                assert state["handover"]["return_worker"] == "qwen38"
+                assert state["handover"]["waiting_chat"] == 1
+                assert state["workers"]["qwen4"]["queued"] == 3
+                assert state["policy"] == {"chat_idle_seconds": 30, "max_pending": 8}
+                assert abi not in str(state)
+            async with http.post(status, json={"action": "stop"}) as resp:
+                assert resp.status in (404, 405)
             endpoint = server.make_url("/v1/chat/scheduling").with_query(model="old+worker")
             async with http.get(endpoint) as resp:
                 assert await resp.json() == {

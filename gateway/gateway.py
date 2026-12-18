@@ -30,6 +30,7 @@ from api_routes import (
     CHAT_HEALTH,
     CHAT_MODELS,
     MANAGER_HEALTH,
+    MANAGER_SCHEDULING,
     SCHEDULING,
     STREAM,
     TELEMETRY,
@@ -224,6 +225,10 @@ class Manager:
                     "uptime_seconds": int(time.monotonic() - self.started),
                 },
                 headers={"Cache-Control": "no-store"},
+            )
+        if path == MANAGER_SCHEDULING:
+            return web.json_response(
+                self.scheduler.snapshot(), headers={"Cache-Control": "no-store"}
             )
         if path == SCHEDULING:
             # Control updates must not queue behind the response they control

@@ -1,5 +1,6 @@
 """Public workload routes and the private paths spoken by each engine."""
 
+MANAGER_SCHEDULING = "/v1/manager/scheduling"
 MANAGER_HEALTH = "/v1/manager/health"
 WORKERS = "/v1/manager/workers"
 TELEMETRY = "/v1/manager/telemetry"
@@ -100,6 +101,7 @@ def routes(workers):
         *READ,
         AUDIO_CAPABILITIES,
         MANAGER_HEALTH,
+        MANAGER_SCHEDULING,
         WORKERS,
         TELEMETRY,
         STREAM,

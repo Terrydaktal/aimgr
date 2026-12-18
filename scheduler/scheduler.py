@@ -170,6 +170,31 @@ class Scheduler:
     def idle_for(self, name):
         return self.adaptive.idle(name, self.manager.workers[name]["idle_seconds"])
 
+    def snapshot(self):
+        """Read only in-memory scheduling state, without probing or waking workers."""
+        m = self.manager
+        return {
+            "schema": "urn:aimgr:scheduling:v1",
+            "handover": self.switch.state(),
+            "buffered_bytes": self.buffered,
+            "policy": {key: self.policy[key] for key in (
+                "max_pending", "queue_seconds", "chat_idle_seconds",
+                "buffer_mib", "promotion_retry_seconds",
+            ) if key in self.policy},
+            "workers": {
+                name: {
+                    "active": counts["active"],
+                    "queued": counts["queued"],
+                    "waiting_for": self.waiting.get(name),
+                    "chat_yields": self.yields.get(name, 0),
+                    "draining": name in m.draining,
+                    "blocked": name in m.blocked,
+                    "transition": m.transition.get(name),
+                }
+                for name, counts in m.metrics.items()
+            },
+        }
+
     def status(self, name):
         stats = self.manager.metrics[name]
         result = {

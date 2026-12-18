@@ -232,6 +232,7 @@ OpenAI clients can continue to use `/v1/models`, `/v1/chat/completions` and
 | Method | Path | Purpose |
 | --- | --- | --- |
 | GET | `/v1/manager/health` | Check aimgr and its uptime |
+| GET | `/v1/manager/scheduling` | Inspect workload queues, GPU handover and admission policy |
 | GET | `/v1/manager/workers` | List models and check each worker’s state |
 | GET | `/v1/manager/telemetry` | Read hardware and worker counters. Add `?detail=workers` for lifecycle state |
 | GET | `/v1/manager/telemetry/stream` | Subscribe to telemetry updates |
@@ -279,6 +280,12 @@ the inference queue and does not keep the GPU busy.
 aimgr supplies Qwen3.8's snapshot ABI and translates its errors. Qwen4 supports the
 lease format directly. Older Qwen3.8 clients can still POST their own ABI through
 `/v1/chat/priority` or `/qwen-radiance/priority`.
+
+Use `GET /v1/manager/scheduling` for the shared GPU. Its read-only
+`urn:aimgr:scheduling:v1` response includes handover state, each worker's active and
+queued gateway requests, waits and transitions, and the configured queue limits.
+These counts exclude queues internal to an engine. Reading the snapshot never starts
+a worker or changes its priority.
 
 ### Sharing images between workers
 
