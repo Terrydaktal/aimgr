@@ -2,7 +2,9 @@
 
 import asyncio
 import time
+from pathlib import Path
 import pytest
+from deployment.rollback import Snapshot
 from telemetry.operations import Operations
 from telemetry.usage import Usage
 
@@ -52,6 +54,20 @@ def test_energy_no_stale_samples(monkeypatch):
     with usage.request("face", "iris", "gpu"):
         clock[0] += 2
     assert usage.report(["face"])["iris"]["face"]["estimated_wh"] == pytest.approx(0.1)
+
+
+def test_restore_files_and_links(tmp_path):
+    values = tmp_path / "config", tmp_path / "current", tmp_path / "new"
+    values[0].write_bytes(b"original")
+    values[1].symlink_to("original")
+    snapshot = Snapshot(values)
+    values[1].unlink()
+    for item in values:
+        item.write_bytes(b"changed")
+    snapshot.restore()
+    assert values[0].read_bytes() == b"original"
+    assert values[1].readlink() == Path("original")
+    assert not values[2].exists()
 
 
 def test_history_preserves_engine_rates(tmp_path):

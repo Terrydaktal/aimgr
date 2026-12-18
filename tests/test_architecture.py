@@ -248,3 +248,14 @@ def test_shared_release_selection(tmp_path):
     deploy.select_shared(b)
     assert (tmp_path / "previous").resolve() == a
     assert (tmp_path / "current").resolve() == b
+
+
+@pytest.mark.parametrize("extra", ["../gateway.py", "worker.py", "test_worker.py"])
+def test_reject_invalid_worker_modules(tmp_path, extra):
+    source = tmp_path / "runtime/python-workers"
+    source.mkdir(parents=True)
+    (source / "sources.json").write_text(json.dumps({
+        "common": ["worker.py", "worker_progress.py"], "models": {"clip": extra},
+    }))
+    with pytest.raises(ValueError, match="manifest"):
+        deploy.worker_files(tmp_path, {"workers": {"clip": {"adapter": "python"}}})

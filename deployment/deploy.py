@@ -14,6 +14,102 @@ if HERE.name == "deployment":
     HERE = HERE.parent
 
 
+def worker_identity(files):
+    """Bind all executable modules and their model settings to a release."""
+    hashes = {name: hashlib.sha256(data).hexdigest() for name, data in files.items()}
+    return hashlib.sha256(json.dumps(hashes, sort_keys=True).encode()).hexdigest()[:16]
+
+
+# Source locations are fixed by the worker ID. A model setting must never
+# nominate an arbitrary file outside its own checkout.
+MODEL_SOURCES = {
+    "clip": ("image-inference", "clip/siglip.py"),
+    "face": ("image-inference", "face/buffalo.py"),
+    "ocr": ("image-inference", "ocr/easyocr/easy.py"),
+    "paddle": ("image-inference", "ocr/paddleocr/paddle_text.py"),
+    "minilm": ("text-inference", "minilm/minilm.py"),
+}
+
+
+def model_source(root, name, filename):
+    repo, relative = MODEL_SOURCES[name]
+    if Path(relative).name != filename:
+        raise ValueError(f"Invalid model module in source manifest: {name}")
+    variable = repo.upper().replace("-", "_") + "_ROOT"
+    checkout = Path(os.environ.get(variable, root.parent / repo)).expanduser().resolve()
+    source = checkout / relative
+    if source.resolve(strict=True) != source or not source.is_file():
+        raise ValueError(f"Unsafe model path for {name}")
+    return source
+
+
+def worker_files(root, config, only=None):
+    """Return one isolated source payload and one locked project per worker."""
+    src = root / "runtime/python-workers"
+    manifest = json.loads((src / "sources.json").read_text())
+    workers = {k: w for k, w in config["workers"].items() if w["adapter"] == "python"}
+    if (
+        not isinstance(manifest, dict)
+        or manifest.get("common") != ["worker.py", "worker_progress.py"]
+        or not isinstance(manifest.get("models"), dict)
+        or set(manifest["models"]) != workers.keys()
+    ):
+        raise ValueError("Invalid inference worker source manifest")
+    result = {}
+    for name, spec in workers.items():
+        if only and name != only:
+            continue
+        model = manifest["models"][name]
+        if (
+            not isinstance(model, str)
+            or not model.endswith(".py")
+            or not model[:-3].isidentifier()
+            or model.startswith("test_")
+            or model in manifest["common"]
+        ):
+            raise ValueError("Invalid model module in source manifest")
+        sources = {}
+        for filename in manifest["common"]:
+            path = src / filename
+            if path.resolve(strict=True) != root.resolve() / "runtime/python-workers" / filename:
+                raise ValueError(f"Unsafe shared worker source: {filename}")
+            sources[filename] = path.read_bytes()
+        path = model_source(root, name, model)
+        sources[model] = path.read_bytes()
+        folder = path.parent
+        settings = {k: spec[k] for k in ("budget_mib", "port", "model", "model_dir")}
+        settings.update(gpu_pci=Path(config["gpu"]["sysfs"]).name, module=model[:-3])
+        sources["worker-settings.json"] = json.dumps(
+            {name: settings}, sort_keys=True
+        ).encode()
+        lock = {}
+        for filename in ("pyproject.toml", "uv.lock"):
+            file = folder / filename
+            if file.is_symlink():
+                raise ValueError("Worker dependency inputs must belong to the model")
+            lock[filename] = file.read_bytes()
+        sources["environment"] = worker_identity(lock).encode()
+        result[name] = sources, lock
+    return result
+
+
+def worker_payload(root, config, only=None):
+    files, releases = {}, {}
+    for name, (sources, lock) in worker_files(root, config, only).items():
+        releases[name] = {
+            "worker": worker_identity(sources),
+            "env": worker_identity(lock),
+            "modules": sorted(sources),
+        }
+        files.update(
+            {f"payload/{name}/{file}": data for file, data in (sources | lock).items()}
+        )
+    if not releases:
+        raise ValueError("No matching Python worker")
+    files["worker-releases.json"] = json.dumps(releases, indent=2).encode()
+    return files, releases
+
+
 def bundle():
     from registry import ROOT, generate
 
