@@ -68,6 +68,11 @@ aimgr tunnel status
 | `aimgr models`, `aimgr releases`, `aimgr storage` | Inspect model locations, revisions, service and environment selections, and allocated bytes by directory. |
 | `aimgr history [WORKER]` | Review retained activity, latency, throughput, loading times, failures and estimated GPU energy. |
 | `aimgr logs [WORKER] --limit 20` | Show the latest content-free service and inference events. |
+| `aimgr queue` | Show pending jobs, position within the current queue, time waiting and reason |
+| `aimgr cancel JOB_ID` | Cancel a queued request before loading, batch commitment or inference |
+| `aimgr scheduling` | Inspect admission limits, scheduling classes, measured costs and batching counters |
+| `aimgr events` | Follow job and worker transitions. Press Ctrl+C to stop viewing |
+| `aimgr capabilities` | List public routes by HTTP method |
 | `aimgr benchmark` | Time manager health requests on AI after one warmup. Add `clip`, `paddle`, `face` or `ocr` for Iris synthetic batches of 1, 4 and 8. These start workers on demand. |
 | `aimgr benchmark minilm` | Compare single queries and batches, including repeat lookups. |
 | `aimgr benchmark qwen4`, `aimgr benchmark qwen38` | Send synthetic prompts to a ready, idle chat engine. Compare time to first token, prefix reuse and decode timings. The probe can displace warm cache entries. |
@@ -160,9 +165,15 @@ saving prompts, audio, frames or embeddings.
 Whisper needs exclusive access. After 30 seconds without a chat request,
 aimgr can borrow the GPU from an idle Qwen worker. It checks the service
 invocation, the engine queue and the worker's admission controls before
-graceful shutdown. A busy engine can refuse. Qwen3.8 flushes its buffered
-snapshot updates during shutdown. Qwen4 retains published disk checkpoints.
-Both lose resident GPU and RAM state, so a restored chat can require prefill.
+releasing memory. A busy engine can refuse. Qwen3.8 flushes buffered
+snapshot updates and shuts down. With at least 14 GiB of available host
+memory, aimgr asks Qwen4 to park in place. The process can keep host
+checkpoints and reload sealed weights from the model file. The driver must
+show less than 2 GiB in use before Whisper can take the card. If the
+engine retains too much VRAM, aimgr falls back to graceful shutdown.
+Below 8 GiB of available host memory, aimgr can stop the exact parked
+invocation and retain the intent to restart it. A full stop loses warm
+state. Published disk checkpoints survive either path.
 
 Pi calls `POST /v1/chat/resume?model=MODEL_ID` with no body before checking
 readiness. A prompt waits for the active GPU batch to finish and takes
@@ -171,7 +182,9 @@ checks before submission. Only the chat temporarily displaced by aimgr is
 automatically restarted. Manually stopped models stay stopped. Health and
 telemetry checks never trigger a restore. Without a new prompt, aimgr returns
 the GPU when its automatic Whisper worker expires after 60 idle seconds.
-Repeated use can extend that to 120 seconds. If Whisper needs recycling
+Repeated use can extend retention up to 300 seconds. With a chat waiting
+to return and enough samples, the scheduler shortens this timeout using
+the recent gaps between windows and median restore time. If Whisper needs recycling
 between windows, a 20-second grace period lets the next window arrive
 without an extra chat reload. Interactive requests bypass this delay.
 The name of the displaced worker survives a manager restart in
@@ -199,6 +212,66 @@ single request expire earlier. Frequently used workers can stay warm longer.
 Only idle, automatically started Python workers with the same systemd invocation
 can be recycled after three consecutive failed probes. Repeated failures pause
 automatic starts for up to five minutes. The next request retries startup.
+
+### Queue order and model placement
+
+Chat retains its separate GPU handover guard. Its engine schedules individual
+answers. For other workers, aimgr orders requests first at the worker and
+then at the shared GPU. A running batch finishes before a handover. The
+gateway accepts these optional headers.
+
+| Header | Effect |
+| --- | --- |
+| `X-Aimgr-Profile` | `interactive`, `user`, `background` or `maintenance`, in that order. `bulk` means `background`. Transcription batches default to background and other non-chat requests to user. |
+| `X-Aimgr-Deadline-Ms` | Positive integer limiting the admission wait within the configured timeout. An accepted inference can run longer. |
+| `X-Aimgr-Request-Id` | Optional correlation label of 1–64 ASCII letters, digits, underscores, periods or hyphens. Use an opaque value. Anyone on the trusted endpoint can read active jobs. |
+| `X-Aimgr-Reservation` | Present a short-lived token for the matching worker to move up one class, up to interactive. |
+
+Within a class, the scheduler favours a different client from the last one,
+then the earlier deadline. After two seconds in one queue, older requests
+take precedence in arrival order. This does not override GPU safety, chat
+handover or a draining worker. A reservation accepts a JSON body such as
+`{"worker":"clip","seconds":10}`. The maximum is 30 seconds per reservation,
+with one live reservation per worker. The token can delay idle release or
+automatic borrowing. It neither starts a model nor guarantees exclusive use.
+
+For eligible cold starts, aimgr compares median startup and per-item costs
+after observing at least three requests and one load on each device. Small
+MiniLM queries can use CPU immediately. Recent chat restore costs can extend
+the idle delay before bulk work borrows the GPU. Frequent image sequences
+can trigger speculative startup after five observations with at least 80%
+agreement. The scheduler keeps bounded timing samples, batch limits and
+worker transition counts in `~/.local/state/aimgr/residency.json`. It discards
+estimates for changed worker identities. Reservations expire on restart.
+The file contains no prompts, audio, images or client identifiers.
+
+A CPU worker needs recent bulk demand and sufficient free VRAM to merit
+promotion. After a refusal, a change in capacity or a worker release can
+enable another attempt. Idle CPU workers can stay warm for eight minutes
+(15 for MiniLM) with at least 12 GiB of host memory available. Under 6 GiB,
+the idle limit falls to 15 seconds. For a queued background batch, aimgr
+can release idle automatic GPU workers if the estimated savings cover
+their shutdown and likely reload costs. Hardware guards still apply.
+
+`aimgr scheduling --json` exposes startup phases, file read-ahead hints,
+recent lifecycle durations and promotion decisions. Qwen3.8 reuses TVM FFI
+and AMD COMGR artefacts under `llm/qwen/cache/qwen3.8/runtime/aimgr-*`
+on the AI drive. Each directory is keyed by engine image, runtime ABI and
+pinned files. Read-ahead is advisory. The native Qwen4 loader uses direct
+I/O and skips that step. See the [R9700 measurements](benchmarks/results/20261218-residency.md).
+
+Compatible background and maintenance requests can share a worker invocation
+for MiniLM, image batches and Whisper ASR1. The collection window is up to
+2 ms under recent demand or contention. The gateway checks options and
+limits, restores image indices and separates results by input or audio digest.
+Region-specific requests, explicit deadlines, reservations and authenticated
+requests stay separate. A combined batch shares a failure outcome. Its members
+cannot be individually cancelled once assembled. Use `GET /v1/manager/jobs`
+to check `cancellable` and obtain the server-generated ID. Queue order is
+local to the resource each request is waiting for.
+
+See [the scheduler benchmark](benchmarks/results/20261218-manager.md) for
+the measured costs and limitations.
 
 ## Resource accounting
 
@@ -245,6 +318,19 @@ OpenAI clients can continue to use `/v1/models`, `/v1/chat/completions` and
 | Method | Path | Purpose |
 | --- | --- | --- |
 | GET | `/v1/manager/health` | Check aimgr and its uptime |
+| GET | `/v1/manager/capabilities` | Discover available routes, profiles and event format |
+| GET | `/v1/manager/openapi.json` | Download the live OpenAPI 3.1 description |
+| GET | `/v1/manager/models` | List configured models, worker mappings and placement options |
+| GET | `/v1/manager/models/{model}` | Inspect one model by ID or worker name. Use the worker name for IDs containing slashes |
+| GET | `/v1/manager/jobs` | List live requests, including inference |
+| GET | `/v1/manager/jobs/{job}` | Check phase, placement and cancellation eligibility |
+| POST | `/v1/manager/jobs/{job}/cancel` | Request cancellation before commitment. An active job returns 409 |
+| GET | `/v1/manager/events` | Follow live job and systemd events as newline-delimited JSON |
+| GET | `/v1/manager/scheduling/policy` | Inspect limits, cost estimates and combined request counts |
+| GET | `/v1/manager/scheduling/queue` | Inspect waiting jobs and workers |
+| GET, POST | `/v1/manager/scheduling/reservations` | List active holds without tokens or request a short hold |
+| POST | `/v1/manager/scheduling/reservations/{token}/release` | Release a hold early |
+| GET | `/v1/manager/telemetry/history` | Get aggregate timings, outcomes and resource usage |
 | GET | `/v1/manager/scheduling` | Inspect workload queues, GPU handover and admission policy |
 | GET | `/v1/manager/workers` | List models and check each worker’s state |
 | GET | `/v1/manager/workers/{worker}` | Inspect one worker without probing the others |
@@ -262,6 +348,9 @@ OpenAI clients can continue to use `/v1/models`, `/v1/chat/completions` and
 | POST | `/v1/chat/resume` | Request the return of a displaced chat engine |
 | POST | `/v1/chat/completions` | Generate a chat response |
 | POST | `/v1/chat/text-completions` | Complete a text prompt |
+| GET | `/v1/chat/cache/snapshots?model=ID` | Read anonymised snapshot metadata for Qwen4 or Qwen3.8 |
+| GET | `/v1/chat/cache/statistics?model=ID` | Get aggregate state and storage counters |
+| POST | `/v1/chat/cache/flush?model=ID` | Publish pending Qwen3.8 data. Qwen4 publishes automatically and returns 409 |
 | POST | `/v1/chat/cache/preview` | Estimate prompt reuse |
 | POST | `/v1/chat/cache/check-reuse` | Check cached context against a prompt |
 | POST | `/v1/chat/cache/prefetch-snapshot` | Prefetch a saved snapshot |
@@ -283,6 +372,7 @@ OpenAI clients can continue to use `/v1/models`, `/v1/chat/completions` and
 | POST | `/v1/images/ocr/detect/batch` | Detect text in selected frames |
 | POST | `/v1/images/ocr/recognize` | Read text with EasyOCR |
 | POST | `/v1/images/ocr/recognize/batch` | Read text in selected frames |
+| GET | `/v1/text/capabilities` | Discover text models, formats and limits |
 | POST | `/v1/text/embed` | Embed a list of strings with MiniLM |
 
 ### Scheduling
@@ -346,7 +436,26 @@ The `workers` entries for audio, image and text inference include `waiting_for` 
 `queued`, `active` and `requests` counters. The advisory `X-Aimgr-Client` label
 accepts `diarise`, `tgbackman` and `iris`. Other values count as `other`.
 Chat requests carrying Pi request or cache identifiers are attributed to
-`pi`. Labels have no effect on scheduling.
+`pi`. Labels help rotate callers of equal priority. They confer no authority.
+
+Use `uv run python api/export.py` for a local OpenAPI document or add
+`--client pi`, `--client iris`, `--client diarise` or `--client tgbackman`
+for the minimum route set verified by deployment. Gateway errors include
+`error.message`, `error.status` and `error.retryable`. Worker responses retain
+their original formats. Check job state before retrying a mutation.
+
+Public status reads share probes for up to 250 ms. Systemd notifications
+invalidate cached state and wake the scheduler. The manager can fall back
+to systemctl. Lifecycle decisions use fresh identity checks. Snapshot reads
+share an inventory scan for three seconds. Snapshot IDs are hashed. Qwen4
+reports allocated bytes and Qwen3.8 reports file bytes. A compatible store
+alone cannot establish whether the next prompt has a matching prefix.
+
+The event stream opens with `connected` and sends keepalives during quiet
+periods. Refresh job and worker state after a reconnect or a `resync` event.
+History separates preparation, admission wait, load and `inference_ms` (time
+forwarding and receiving the worker response, including streaming). Older
+records lack preparation time.
 
 The stream shares one GPU reader across subscribers. It samples temperatures, fan and VRAM at 4 Hz while subscribed and 1 Hz when idle. Full diagnostic readings are recorded once per second in two rotating 32 MiB files under `~/.local/state/aimgr/gpu-hardware/`. Only the manager should own the history lock. The writer holds an exclusive lock to prevent multiple samplers from appending to the same history.
 
@@ -388,6 +497,10 @@ For the historical integration suite only, use `python3 tools/link_workspace.py 
 
 ### How a request reaches a worker
 
+`configs/model-catalog.json` defines model weights and memory budgets for
+the Python workers. `configs/models.json` defines worker policy and
+`configs/profiles.json` identifies chat engines. `registry.py` validates
+and compiles these inputs during deployment.
 `gateway/gateway.py` accepts application requests. `scheduler/scheduler.py`
 queues background work and `scheduler/resources.py` checks device capacity.
 `workers/adapters.py` interprets worker status, `workers/lifecycle.py`
