@@ -145,6 +145,7 @@ def bundle():
         "adaptive.py",
         "handover.py",
         "telemetry/usage.py",
+        "telemetry/startup.py",
         "telemetry/operations.py",
         "control.py",
         "registry.py",
@@ -184,6 +185,8 @@ def bundle():
         "workers/parking.py",
         "scheduler/policy.py",
         "scheduler/placement.py",
+        "scheduler/residency.py",
+        "scheduler/admission.py",
         "scheduler/batching.py",
     ):
         files[Path(module).name] = (ROOT / module).read_bytes()

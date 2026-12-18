@@ -17,6 +17,9 @@
     "share_with": "qwen4",
     "headroom_mib": 3072
   },
+  "read_ahead": {
+    "qwen38": ["Qwen3.8-27B-Uncensored-MXFP4-awq", "Qwen3.8-27B-DFlash2-FP8"]
+  },
   "scheduler": {
     "queue_seconds": 120,
     "chat_idle_seconds": 30,
