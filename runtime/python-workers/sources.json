@@ -1,0 +1,13 @@
+{
+  "common": [
+    "worker.py",
+    "worker_progress.py"
+  ],
+  "models": {
+    "clip": "siglip.py",
+    "face": "buffalo.py",
+    "ocr": "easy.py",
+    "paddle": "paddle_text.py",
+    "minilm": "minilm.py"
+  }
+}
