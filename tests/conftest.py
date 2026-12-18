@@ -8,6 +8,12 @@ from unittest.mock import Mock
 import pytest
 
 
+@pytest.fixture(autouse=True)
+def isolated_control_socket(monkeypatch, tmp_path):
+    # Never route a unit test through the developer's running tunnel.
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path / "test-runtime"))
+
+
 def pytest_addoption(parser):
     parser.addoption(
         "--standalone",
@@ -53,7 +59,10 @@ def standalone_engine(request, monkeypatch):
 
     # The standalone job has no qualified systemd unit. Test its mount
     # validation separately with the explicit release fixtures.
-    if not (registry.checkout("QWEN4_ROOT", "qwen4-r9700") / "llm/qwen4/qwen4-radiance.service").exists():
+    if not (
+        registry.checkout("QWEN4_ROOT", "qwen4-r9700")
+        / "llm/qwen4/qwen4-radiance.service"
+    ).exists():
         from pathlib import Path
 
         configs = Path(registry.__file__).parent / "configs"
