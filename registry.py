@@ -56,7 +56,9 @@ def verify_qwen4_release(profile, drive, unit):
 
 
 def qualified_unit():
-    return (checkout("QWEN4_ROOT", "qwen4-r9700") / "llm/qwen4/qwen4-radiance.service").read_text()
+    return (
+        checkout("QWEN4_ROOT", "qwen4-r9700") / "llm/qwen4/qwen4-radiance.service"
+    ).read_text()
 
 
 def generate():
@@ -69,7 +71,9 @@ def generate():
     profiles = backend.read_backend_profiles(folder / "profiles.json")["backends"]
     policy = json.loads((folder / "models.json").read_text())
     contract = backend.build_contract(
-        checkout("QWEN38_ROOT", "qwen3.8-r9700"), policy.pop("pins").__getitem__, profiles=profiles
+        checkout("QWEN38_ROOT", "qwen3.8-r9700"),
+        policy.pop("pins").__getitem__,
+        profiles=profiles,
     )
     shared = policy["gpu"]["share_with"]
     if profiles.get(shared, {}).get("adapter") != backend.FLEET_ADAPTER:
@@ -82,6 +86,7 @@ def generate():
             policy["drive"],
             qualified_unit(),
         )
+    definitions = json.loads((folder / "model-catalog.json").read_text())
     workers = {}
     for name, row in profiles.items():
         legacy = row["adapter"] == backend.LEGACY_ADAPTER
@@ -97,6 +102,10 @@ def generate():
     for name, spec in policy["workers"].items():
         if name in workers or not re.fullmatch("[a-z][a-z0-9-]*", name):
             raise ValueError("Invalid or duplicate worker name")
+        definition = definitions[spec["model"]]
+        spec.update(
+            {k: definition[k] for k in ("weights", "budget_mib") if k in definition}
+        )
         if spec["kind"] in {"clip", "face", "ocr", "text"}:
             cpu_only = spec.get("cpu_only", False)
             spec.update(
@@ -134,7 +143,27 @@ def generate():
     if len({w["port"] for w in workers.values()}) != len(workers):
         raise ValueError("Duplicate worker port")
     policy["gpu"]["sysfs"] = str(chat_backend.GPU_USED.parent)
-    return {**policy, "profiles": profiles, "contract": contract, "workers": workers}
+    # Chat model identities come from the qualified release contract.
+    models = {
+        w["model"]: {
+            k: v for k, v in definitions.get(w["model"], {}).items() if k != "weights"
+        }
+        for w in workers.values()
+    }
+    for key, row in profiles.items():
+        models[workers[key]["model"]].update(
+            engine="Radiance",
+            context_tokens=contract.get("max_model_len")
+            if key == policy["legacy"]
+            else row.get("contextWindow"),
+        )
+    return {
+        **policy,
+        "definitions": models,
+        "profiles": profiles,
+        "contract": contract,
+        "workers": workers,
+    }
 
 
 def client_release(config):
@@ -150,7 +179,9 @@ def sync_client(pi_source=None):
     folder = Path(__file__).parent / "configs"
     release = client_release(generate())
     client = pi_source or pi_root() / "integrations/pi/backend-lifecycle.json"
-    launcher = client.parents[2] / "launchers/radiance/scripts/pi-radiance-launch-helper"
+    launcher = (
+        client.parents[2] / "launchers/radiance/scripts/pi-radiance-launch-helper"
+    )
     source = launcher.read_text()
     pins = json.loads((folder / "models.json").read_text())["pins"]
     manifest = launcher.parents[1] / "client/aimgr-v1.json"
@@ -177,7 +208,9 @@ def sync_client(pi_source=None):
         raise ValueError("Refusing to replace linked profile")
     if client.read_bytes() != (folder / "profiles.json").read_bytes():
         replace(client, (folder / "profiles.json").read_bytes())
-    if "CLIENT_PINS_SHA256" in pins and (not manifest.exists() or manifest.read_bytes() != release):
+    if "CLIENT_PINS_SHA256" in pins and (
+        not manifest.exists() or manifest.read_bytes() != release
+    ):
         replace(manifest, release)
     if source != launcher.read_text():
         launcher.write_text(source)

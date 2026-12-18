@@ -46,41 +46,31 @@
       "kind": "clip",
       "idle_seconds": 120,
       "model": "ViT-L-16-SigLIP2-384",
-      "port": 18101,
-      "budget_mib": 2048,
-      "weights": "ViT-L-16-SigLIP2-384/openclip"
+      "port": 18101
     },
     "ocr": {
       "kind": "ocr",
       "idle_seconds": 120,
       "model": "easyocr-english",
-      "port": 18102,
-      "budget_mib": 2560,
-      "weights": "easyocr"
+      "port": 18102
     },
     "face": {
       "kind": "face",
       "idle_seconds": 120,
       "model": "buffalo_l",
-      "port": 18103,
-      "budget_mib": 1024,
-      "weights": "insightface/buffalo_l"
+      "port": 18103
     },
     "paddle": {
       "kind": "ocr",
       "idle_seconds": 120,
       "model": "PP-OCRv5_mobile_det",
-      "port": 18104,
-      "budget_mib": 1536,
-      "weights": "paddleocr/PP-OCRv5_mobile_det"
+      "port": 18104
     },
     "minilm": {
       "kind": "text",
       "idle_seconds": 120,
       "model": "sentence-transformers/all-MiniLM-L6-v2",
-      "port": 18105,
-      "budget_mib": 1536,
-      "weights": "all-MiniLM-L6-v2"
+      "port": 18105
     }
   }
 }

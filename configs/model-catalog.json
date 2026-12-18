@@ -1,0 +1,25 @@
+{
+  "large-v3": {
+    "engine": "faster-whisper"
+  },
+  "ViT-L-16-SigLIP2-384": {
+    "weights": "ViT-L-16-SigLIP2-384/openclip",
+    "budget_mib": 2048
+  },
+  "easyocr-english": {
+    "weights": "easyocr",
+    "budget_mib": 2560
+  },
+  "buffalo_l": {
+    "weights": "insightface/buffalo_l",
+    "budget_mib": 1024
+  },
+  "PP-OCRv5_mobile_det": {
+    "weights": "paddleocr/PP-OCRv5_mobile_det",
+    "budget_mib": 1536
+  },
+  "sentence-transformers/all-MiniLM-L6-v2": {
+    "weights": "all-MiniLM-L6-v2",
+    "budget_mib": 1536
+  }
+}
