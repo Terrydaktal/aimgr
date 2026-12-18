@@ -44,8 +44,19 @@ class Hub:
     @staticmethod
     def public_worker(info):
         # Never expose unit names, paths, model arguments or diagnostic text.
-        fields = ("kind", "device", "state", "worker_state", "in_flight", "waiting",
-                  "build", "engine_version", "config_fingerprint", "model_revision", "loading_ms")
+        fields = (
+            "kind",
+            "device",
+            "state",
+            "worker_state",
+            "in_flight",
+            "waiting",
+            "build",
+            "engine_version",
+            "config_fingerprint",
+            "model_revision",
+            "loading_ms",
+        )
         if not isinstance(info, dict):
             return {"state": "unreachable"}
         return {key: info[key] for key in fields if key in info}
@@ -60,11 +71,13 @@ class Hub:
     async def _inspect_workers(self):
         mgr = self.manager
         results = await asyncio.gather(
-            *(mgr.inspect(name) for name in mgr.workers),
+            *(getattr(mgr, "status_read", mgr.inspect)(name) for name in mgr.workers),
             mgr.unit_info("diarise-archive.service"),
             return_exceptions=True,
         )
-        rows = {name: self.public_worker(info) for name, info in zip(mgr.workers, results)}
+        rows = {
+            name: self.public_worker(info) for name, info in zip(mgr.workers, results)
+        }
         archive = results[-1]
         if isinstance(archive, dict) and archive.get("ActiveState") == "active":
             try:
@@ -120,8 +133,10 @@ class Hub:
                         self.publish("hardware", sample)
                         vram = None
                         if row and row.get("kfd_scan_complete"):
-                            vram = await asyncio.to_thread(resident,self.manager.workers,row.get("kfd_clients"))
-                        self.manager.scheduler.observe(sample,vram)
+                            vram = await asyncio.to_thread(
+                                resident, self.manager.workers, row.get("kfd_clients")
+                            )
+                        self.manager.scheduler.observe(sample, vram)
                         if full:
                             await asyncio.to_thread(history.append, row)
                             self.history_active = True

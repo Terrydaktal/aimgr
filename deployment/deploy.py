@@ -179,6 +179,7 @@ def bundle():
         files[name] = (HERE / source / name).read_bytes()
     for module in (
         "models/catalog.py",
+        "workers/unit_state.py",
     ):
         files[Path(module).name] = (ROOT / module).read_bytes()
     files["cache_deployment.py"] = (
