@@ -15,6 +15,11 @@ HELP = """NAME
 SYNOPSIS
     aimgr [overview | status | health | metrics | telemetry] [WORKER]
     aimgr usage [WORKER]
+    aimgr doctor|jobs|models|releases|gpu|history|logs|benchmark [WORKER] [--json]
+    aimgr storage [--json]
+    aimgr watch [WORKER] [--once] [--interval SECONDS]
+    aimgr deploy [WORKER] [--prepare]
+    aimgr rollback [WORKER]
     aimgr current
     aimgr start|load WORKER [--if-free] [--device auto|gpu|cpu]
     aimgr stop|unload|drain|resume WORKER
@@ -36,8 +41,9 @@ DESCRIPTION
     estimated GPU busy time and sampled worker VRAM since manager startup.
 
 OPTIONS
+    --limit N           Limit logs or loopback benchmark samples to 1–500.
     --if-free           Only start a chat worker if the GPU is available.
-    --device DEVICE     Choose placement for a vision worker.
+    --device DEVICE     Choose placement for a Python worker.
     -h, --help          Show help. See also aimgr llm cache --help.
 
 OPERATION
@@ -60,7 +66,7 @@ FILES
     $XDG_RUNTIME_DIR/aimgr-tunnel/ssh
 
 PATHS
-    SSH host ai runs ~/.local/bin/aimgr. INFERENCE_ROOT selects the inference
+    SSH host ai runs ~/.local/bin/aimgr. QWEN38_ROOT selects the Qwen3.8
     checkout for cache inspection. It defaults to the sibling inference folder.
 
 SECURITY NOTES
@@ -107,12 +113,20 @@ def cache(argv):
         print(vllm_help(prog), end="")
         return 0
 
-    src = Path(os.environ.get("INFERENCE_ROOT", root.parent / "inference")).expanduser() / "src"
+    src = (
+        Path(os.environ.get("INFERENCE_ROOT", root)).expanduser()
+        / "src"
+    )
     adapters = ("kv_cache_store", "radiance_cache_audit", "radiance_memory")
+    legacy = Path(os.environ.get("QWEN38_ROOT", root.parent / "qwen3.8-r9700")).expanduser()
     for name in adapters:
-        path = src / "qwen_r9700_lab" / f"{name}.py"
+        folder = src if name == "kv_cache_store" or "INFERENCE_ROOT" in os.environ else legacy / "src"
+        path = folder / "qwen_r9700_lab" / f"{name}.py"
         if not path.is_file():
-            print(f"{prog}: missing {path}. Set INFERENCE_ROOT to the inference checkout.", file=sys.stderr)
+            print(
+                f"{prog}: missing {path}. Check QWEN38_ROOT or the legacy INFERENCE_ROOT override.",
+                file=sys.stderr,
+            )
             return 2
     if str(src) not in sys.path:
         sys.path.insert(0, str(src))
@@ -154,6 +168,14 @@ def worker(argv):
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
     try:
+        root = Path(__file__).resolve().parents[1]
+        if str(root) not in sys.path:
+            sys.path.insert(0, str(root))
+        from cli.commands.operations import COMMANDS
+        from cli.commands.operations import main as operate
+
+        if argv and argv[0] in COMMANDS:
+            return operate(argv, control.overview)
         if argv[:1] == ["cache"]:
             argv = ["llm", *argv]
         if argv[:1] == ["llm"]:
@@ -170,7 +192,13 @@ def main(argv=None):
             print(HELP, end="")
             return 0
         return worker(argv)
-    except (OSError, ValueError, KeyError) as error:
+    except (
+        OSError,
+        ValueError,
+        KeyError,
+        RuntimeError,
+        subprocess.SubprocessError,
+    ) as error:
         print(f"aimgr: {error}", file=sys.stderr)
         return 2
     except KeyboardInterrupt:

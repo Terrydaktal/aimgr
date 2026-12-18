@@ -45,6 +45,15 @@ def parse_args(argv=None):
     parser.add_argument(
         "action",
         choices=(
+            "doctor",
+            "models",
+            "storage",
+            "releases",
+            "logs",
+            "benchmark",
+            "gpu",
+            "jobs",
+            "history",
             "current",
             "status",
             "overview",
@@ -67,7 +76,7 @@ def parse_args(argv=None):
     parser.add_argument(
         "--device",
         choices=("auto", "gpu", "cpu"),
-        help="Vision start policy (default: auto)",
+        help="Worker start policy (default: auto)",
     )
     return parser.parse_args(argv)
 
@@ -80,6 +89,26 @@ def main():
             if args.action == "request"
             else json.dumps(vars(args)).encode()
         )
+        request = json.loads(payload)
+        if isinstance(request, dict) and request.get("action") in (
+            "models",
+            "releases",
+            "doctor",
+            "storage",
+            "logs",
+            "benchmark",
+        ):
+            from inspect_host import report
+
+            result = report(
+                request["action"],
+                request.get("target", "all"),
+                min(500, max(1, int(request.get("limit", 20)))),
+            )
+            print(json.dumps(result, indent=None if args.action == "request" else 2))
+            return int(request["action"] == "doctor" and not result["ok"])
+        if isinstance(request, dict) and request.get("action") == "gpu":
+            payload = json.dumps(dict(request, action="overview")).encode()
         with socket.socket(socket.AF_UNIX) as client:
             client.settimeout(2300)
             client.connect(str(control_path()))
