@@ -8,6 +8,7 @@ import time
 
 import chat_backend as chat
 import host_control
+import parking
 import radiance_backend as backend
 from resources import (
     check_peers,
@@ -97,7 +98,7 @@ def run(req, cfg):
     if action == "guard":
         if gpu_workers(workers):
             raise RuntimeError("A Python worker is using the R9700")
-        check_peers(workers, target)
+        check_peers(parking.peers(cfg, target), target)
         if target == legacy:
             backend.Controller(contract).verify_release()
         return 0
@@ -121,13 +122,30 @@ def run(req, cfg):
     if (
         action in ("start", "load", "handoff")
         or (action == "legacy" and req["operation"] == "start")
-    ) and (reason := start_conflict(workers, target)):
+    ) and (reason := start_conflict(parking.peers(cfg, target), target)):
         print(json.dumps({"target": target, "state": "busy", "reason": reason}))
         return chat.DEFERRED
     if action == "legacy":
         print(json.dumps(backend.Controller(contract).execute(req["operation"])))
         return 0
     if target in profiles and action in ("start", "load", "handoff"):
+        if target == cfg["gpu"]["share_with"] and parking.receipt().exists():
+            with host_control.gpu_model_lock():
+                if reason := start_conflict(workers, target):
+                    print(
+                        json.dumps(
+                            {"target": target, "state": "busy", "reason": reason}
+                        )
+                    )
+                    return chat.DEFERRED
+                if service(workers[cfg["audio"]])[
+                    "ActiveState"
+                ] not in chat.STOPPED or gpu_workers(workers):
+                    return chat.DEFERRED
+                report = parking.restore(cfg)
+                if report:
+                    print(json.dumps(report))
+                    return 0
         return chat.on_host(
             backend,
             contract,
@@ -150,20 +168,44 @@ def run(req, cfg):
                     action in ("start", "load")
                     and service(worker)["ActiveState"] in chat.STOPPED
                 ):
-                    if owner:
+                    peers = parking.peers(cfg, target)
+                    if owner and owner in peers:
                         raise RuntimeError(
                             f"{owner} owns the R9700. Drain and unload it first."
                         )
-                    check_peers(workers, target)
+                    check_peers(peers, target)
                     return auxiliary(worker, action, started=True, device="gpu")
                 verify_stop(worker, req)
                 return auxiliary(worker, action)
             if action in ("stop", "unload"):
                 if owner == target:
                     expected = req.get("expected_invocation")
-                    if expected and (states[target].service or {}).get("InvocationID") != expected:
-                        raise RuntimeError("Chat invocation changed before automatic handover")
+                    if (
+                        expected
+                        and (states[target].service or {}).get("InvocationID")
+                        != expected
+                    ):
+                        raise RuntimeError(
+                            "Chat invocation changed before automatic handover"
+                        )
+                    if (
+                        req.get("suspend")
+                        and target == cfg["gpu"]["share_with"]
+                        and parking.suspend(adapters[target], states[target])
+                    ):
+                        print(
+                            json.dumps(
+                                {
+                                    "target": target,
+                                    "suspended": True,
+                                    "invocation": expected,
+                                }
+                            )
+                        )
+                        return 0
                     adapters[target].stop(runtime, states[target])
+                    if target == cfg["gpu"]["share_with"]:
+                        parking.receipt().unlink(missing_ok=True)
                 print(json.dumps({"target": target, "stopped": owner == target}))
             elif action == "flush" and target == owner == legacy:
                 row = ctl.inspect()

@@ -1,0 +1,142 @@
+"""Native fleet suspension, fenced by the exact systemd invocation.
+
+Only aimgr's automatic audio handover can request a park. A parked process
+still owns its service and disk store. Never infer GPU availability from just
+the service name or a saved token.
+"""
+
+import http.client
+import os
+from pathlib import Path
+import time
+from urllib.parse import quote
+
+import chat_backend as chat
+import host_control
+
+
+def receipt():
+    return (
+        Path(os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}"))
+        / "aimgr-parked-fleet"
+    )
+
+
+def fleet(cfg):
+    name = cfg["gpu"]["share_with"]
+    return chat.FleetBackend(name, cfg["profiles"][name], host_control)
+
+
+def held(adapter):
+    try:
+        token = receipt().read_text().strip()
+    except FileNotFoundError:
+        return None
+    if not chat.INVOCATION_ID.fullmatch(token):
+        return None
+    if adapter.service().get("InvocationID") != token:
+        return None
+    if not adapter.identity():
+        return None
+    return token
+
+
+def peers(cfg, target):
+    workers = cfg["workers"]
+    if target != cfg.get("audio") or not receipt().exists():
+        return workers
+    a = fleet(cfg)
+    token = held(a)
+    if token:
+        row = a.fleet()
+        if row.get("state") == "parked" and not (
+            row["in_flight"]
+            or row["waiting"]
+            or row.get("doing")
+            or row.get("vram_bytes_per_card")
+        ):
+            # Reassert the same admission fence at the final systemd guard.
+            a.set_admission(token, admit=False)
+            if held(a) == token and chat.gpu_is_free(host_control):
+                return {key: w for key, w in workers.items() if key != a.name}
+    return workers
+
+
+def action(adapter, op):
+    try:
+        adapter.request(
+            "/admin/models/" + quote(adapter.profile["model"], safe="") + "/" + op,
+            payload={},
+            timeout=120,
+        )
+    except http.client.HTTPException as exc:
+        raise RuntimeError("Fleet action interrupted") from exc
+    return adapter.fleet()["state"]
+
+
+def suspend(adapter, state):
+    token = state.service.get("InvocationID", "")
+    if (
+        not chat.INVOCATION_ID.fullmatch(token)
+        or not state.identity
+        or state.service.get("Restart") != "no"
+    ):
+        raise RuntimeError("Invalid native invocation")
+    adapter.idle()
+    adapter.set_admission(token, admit=False)
+    try:
+        if adapter.observe() != state:
+            raise RuntimeError("Fleet changed during park")
+        path = receipt()
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(token)
+        tmp.replace(path)
+        if action(adapter, "park") != "parked":
+            raise RuntimeError("Fleet did not park")
+        # Fleet counts its private spare allocations as free. Only the
+        # kernel's number tells us that a second process can use the card.
+        until = time.monotonic() + 2
+        while not chat.gpu_is_free(host_control):
+            if time.monotonic() >= until:
+                if adapter.observe() != state:
+                    raise RuntimeError("Fleet changed during park")
+                return False  # Keep the admission fence for graceful stop.
+            time.sleep(0.1)
+        if adapter.observe() != state:
+            raise RuntimeError("Fleet changed during park")
+        return True
+    except chat.ERRORS:
+        if adapter.observe() == state and adapter.fleet()["state"] == "resident":
+            adapter.set_admission(token, admit=True)
+            receipt().unlink(missing_ok=True)
+        raise
+
+
+def restore(cfg):
+    a = fleet(cfg)
+    token = held(a)
+    if not token:
+        return None
+    row = a.fleet()
+    if row["state"] != "resident":
+        if row["state"] != "parked":
+            raise RuntimeError("Native worker is changing state")
+        chat.wait_for_gpu(host_control)
+        start = time.monotonic()
+        if action(a, "load") != "resident":
+            raise RuntimeError("Native restore did not complete")
+        elapsed = round((time.monotonic() - start) * 1000)
+    else:
+        elapsed = 0
+    if held(a) != token:
+        raise RuntimeError("Native invocation changed during restore")
+    a.set_admission(token, admit=True)
+    receipt().unlink(missing_ok=True)
+    return dict(
+        target=a.name,
+        active_invocation_id=token,
+        invocation_id=None,
+        restored=True,
+        restore_ms=elapsed,
+        stopped=False,
+    )

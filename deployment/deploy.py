@@ -181,6 +181,7 @@ def bundle():
         "api/gateway_errors.py",
         "models/catalog.py",
         "workers/unit_state.py",
+        "workers/parking.py",
         "scheduler/policy.py",
         "scheduler/placement.py",
         "scheduler/batching.py",

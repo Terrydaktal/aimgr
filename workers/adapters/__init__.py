@@ -73,7 +73,7 @@ class Fleet(Worker):
             result["stage"] = state
         return {
             "cold": "unloaded",
-            "parked": "unloaded",
+            "parked": "suspended",
             "resident": "ready",
             "failed": "failed",
         }.get(state, "loading")

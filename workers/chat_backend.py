@@ -266,9 +266,9 @@ class FleetBackend:
     def observe(self):
         return BackendState(self.identity(), self.service())
 
-    def request(self, path, *, status=200, payload=None):
+    def request(self, path, *, status=200, payload=None, timeout=3):
         connection = http.client.HTTPConnection(
-            "127.0.0.1", self.profile["port"], timeout=3
+            "127.0.0.1", self.profile["port"], timeout=timeout
         )
         try:
             if payload is None:
@@ -710,7 +710,9 @@ def handoff(host, runtime, adapters, target, start_service, *, if_free=False):
     return report
 
 
-def on_host(backend, contract, profiles, target, start_service, if_free=False, *, host=None):
+def on_host(
+    backend, contract, profiles, target, start_service, if_free=False, *, host=None
+):
     host = backend if host is None else host
     os.umask(0o077)
     signal.signal(signal.SIGHUP, signal.SIG_IGN)
@@ -736,9 +738,7 @@ def on_host(backend, contract, profiles, target, start_service, if_free=False, *
         print(json.dumps({"target": target, "state": "busy", "reason": error.reason}))
         return error.status
     except ERRORS as error:
-        if if_free and isinstance(
-            error, (host.GpuModelLockBusy, ControllerLockBusy)
-        ):
+        if if_free and isinstance(error, (host.GpuModelLockBusy, ControllerLockBusy)):
             print(f"Backend startup deferred: {error}", file=sys.stderr)
             print(
                 json.dumps(
