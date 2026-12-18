@@ -4,6 +4,7 @@ import asyncio
 import time
 from pathlib import Path
 import pytest
+from adaptive import Adaptive, shape
 from deployment.rollback import Snapshot
 from telemetry.operations import Operations
 from telemetry.usage import Usage
@@ -54,6 +55,23 @@ def test_energy_no_stale_samples(monkeypatch):
     with usage.request("face", "iris", "gpu"):
         clock[0] += 2
     assert usage.report(["face"])["iris"]["face"]["estimated_wh"] == pytest.approx(0.1)
+
+
+def test_admission_profiles_cooldown_and_recovery(monkeypatch):
+    policy = Adaptive()
+    clock = [100.0]
+    monkeypatch.setattr(time, "monotonic", lambda: clock[0])
+    assert policy.idle("face", 120) == 120
+    policy.recent["face"].append(100)
+    assert policy.idle("face", 120) == 60
+    for _ in range(3):
+        policy.failed("face")
+        policy.recent["face"].append(100)
+    assert policy.cooling("face") and policy.idle("face", 120) == 240
+    clock[0] += 301
+    assert not policy.cooling("face")
+    assert shape({"size": 3, "side": 1500, "precision": "fp16"}) == "4x2048-fp16"
+    assert shape({"size": True, "side": -1, "precision": "secret"}) == "4x2048-fp32"
 
 
 def test_restore_files_and_links(tmp_path):

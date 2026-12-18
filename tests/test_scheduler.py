@@ -543,3 +543,44 @@ def test_restore_intent_survives_manager_restart(manager, tmp_path):
     assert next_manager.scheduler.status("clip")["effective_budget_mib"] == 2700
     next_manager.scheduler.switch.remember(None)
     assert not original.switch.path.exists()
+
+
+def test_unhealthy_worker_only_recycles_own_idle_invocation(manager,monkeypatch):
+    async def scenario():
+        s=manager.scheduler
+        manager.running["clip"]="ours"
+        s.changed("clip",{"started":True,"device":"gpu","InvocationID":"ours"},True)
+        s.start_times["clip"]-=100
+        async def inspect(name):
+            return {"worker_state":"unreachable","invocation":manager.running[name]}
+        monkeypatch.setattr(manager,"inspect",inspect)
+        for _ in range(2):
+            s.adaptive.probe_at.clear()
+            await s.recover("clip")
+        assert not manager.calls
+        manager.running["clip"]="replacement"
+        s.adaptive.probe_at.clear()
+        await s.recover("clip")
+        assert not manager.calls
+        manager.running["clip"]="ours"
+        for _ in range(3):
+            s.adaptive.probe_at.clear()
+            await s.recover("clip")
+        assert manager.calls==[{"target":"clip","action":"stop","expected_invocation":"ours"}]
+    asyncio.run(scenario())
+
+
+def test_speculative_load_respects_foreground_and_manual_selection(manager):
+    async def scenario():
+        s=manager.scheduler
+        manager.metrics["qwen4"]["active"]=1
+        await s.preload("face")
+        assert not manager.calls
+        manager.metrics["qwen4"]["active"]=0
+        manager.running["face"]="pinned"
+        await s.preload("face")
+        assert not manager.calls
+        manager.running.clear()
+        await s.preload("face")
+        assert manager.calls[0]["if_free"] and manager.calls[0]["device"]=="gpu"
+    asyncio.run(scenario())

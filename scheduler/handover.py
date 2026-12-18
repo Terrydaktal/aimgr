@@ -95,6 +95,7 @@ class Handover:
                 if after["worker_state"] not in ("offline", "unloading", "unreachable"):
                     self.remember(None)
                 self.retry = time.monotonic() + 5
+                self.m.operations.record(owner, "manager", "handover_deferred")
                 self.reason = "Chat handover deferred by worker"
 
     async def resume(self, name):
@@ -131,6 +132,7 @@ class Handover:
                 {"target": name, "action": "start", "if_free": True}, automatic=True
             )
             if result["code"]:
+                self.m.operations.record(name, "manager", "restore_deferred")
                 self.reason = "Chat restore deferred"
                 return False
             return await self.wait_ready(name)
@@ -159,7 +161,11 @@ class Handover:
             or self.running_gpu
             or self.m.metrics[audio]["queued"]
             or audio in self.s.leases
-            or time.monotonic() < self.retry
+            or time.monotonic()
+            < max(
+                self.retry,
+                self.s.last.get(audio, 0) + self.s.policy.get("audio_gap_seconds", 20),
+            )
         ):
             return
         self.retry = time.monotonic() + 5

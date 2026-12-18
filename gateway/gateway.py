@@ -15,6 +15,7 @@ from control import control_path
 from maintenance import event, open_log
 from registry import CONFIG, digest
 from scheduler import Deferred, Scheduler, gpu_stats
+from telemetry.operations import Operations, current_job
 from telemetry.hub import Hub
 from telemetry.requests import counters, finish
 from vision_cache import PREFIX, FrameCache
@@ -115,6 +116,9 @@ class Manager:
         self.started = time.monotonic()
         self.scheduler = Scheduler(self)
         self.frames = FrameCache()
+        self.operations = Operations(
+            config.get("retention", {}).get("history_days", 30)
+        )
 
     def url(self, name):
         return f"http://127.0.0.1:{self.workers[name]['port']}"

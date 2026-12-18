@@ -8,7 +8,10 @@ from collections import Counter
 from contextlib import AsyncExitStack, asynccontextmanager
 from pathlib import Path
 
+from api_routes import canonical, WORKLOADS
 from handover import Handover
+from adaptive import Adaptive, shape
+from telemetry.operations import current_job
 from telemetry.usage import Usage, budgets, read_peaks
 
 
@@ -56,10 +59,12 @@ class Scheduler:
         self.releasing = set()
         self.tasks = set()
         self.retry_at = {}
+        self.prefer_cpu = set()
         self.switch = Handover(self)
         self.usage = Usage()
         self.peaks = {}
         self.peak_path = None
+        self.adaptive = Adaptive()
         self.revisions = Counter()
 
     def restore(self, path):
@@ -68,6 +73,17 @@ class Scheduler:
         self.switch.restore(path)
         self.peak_path = path.with_name("aimgr-worker-peaks.json")
         self.peaks = read_peaks(self.manager.workers, self.peak_path)
+        try:
+            for key, row in json.loads(self.peak_path.read_text()).items():
+                if (
+                    key in self.lanes
+                    and row.get("build")
+                    and row.get("model") == self.manager.workers[key]["model"]
+                ):
+                    self.adaptive.builds[key] = row["build"]
+                    self.adaptive.samples[key] = row.get("shapes", {})
+        except (OSError, ValueError, TypeError, AttributeError):
+            pass
         if path.exists():
             data = json.loads(path.read_text())
             for name, lease in data.items():
@@ -83,18 +99,30 @@ class Scheduler:
         self.usage.sample(sample, vram)
         changed = False
         for name, value in (vram or {}).items():
+            if name in self.adaptive.profiles and self.manager.metrics[name]["active"]:
+                self.adaptive.sample(name, value)
             if self.manager.workers[name].get("budget_mib") and value > self.peaks.get(
                 name, 0
             ):
                 self.peaks[name] = value
                 changed = True
-        if changed and self.peak_path:
+        if changed:
+            self.persist_peaks()
+
+    def persist_peaks(self):
+        if self.peak_path:
             tmp = self.peak_path.with_suffix(".tmp")
             try:
                 tmp.write_text(
                     json.dumps(
                         {
-                            n: {"model": self.manager.workers[n]["model"], "bytes": b}
+                            n: {
+                                "model": self.manager.workers[n]["model"],
+                                "bytes": b,
+                                "build": self.adaptive.builds.get(n),
+                                "shapes": self.adaptive.samples.get(n, {}),
+                                "profile": self.adaptive.profiles.get(n),
+                            }
                             for n, b in self.peaks.items()
                         }
                     )
@@ -139,6 +167,9 @@ class Scheduler:
             "chat_yields": self.yields[name],
         }
 
+    def idle_for(self, name):
+        return self.adaptive.idle(name, self.manager.workers[name]["idle_seconds"])
+
     def status(self, name):
         stats = self.manager.metrics[name]
         result = {
@@ -153,7 +184,16 @@ class Scheduler:
             result["effective_budget_mib"] = budgets(self.manager.workers, self.peaks)[
                 name
             ]
-            result["measured_peak_bytes"] = self.peaks.get(name)
+            profile = self.adaptive.profiles.get(name)
+            peak = self.adaptive.samples.get(name, {}).get(
+                profile, self.peaks.get(name)
+            )
+            result["measured_peak_bytes"] = peak
+            result["workload"] = profile
+            if peak:
+                result["effective_budget_mib"] = budgets(
+                    self.manager.workers, {name: peak}
+                )[name]
         if time.monotonic() - self.usage.observed < 2.5:
             result["resident_gpu_bytes"] = self.usage.vram.get(name)
         if name in self.leases and not stats["queued"] and not stats["active"]:
@@ -161,7 +201,7 @@ class Scheduler:
                 0,
                 round(
                     max(
-                        self.last[name] + self.manager.workers[name]["idle_seconds"],
+                        self.last[name] + self.idle_for(name),
                         self.bulk_until.get(name, 0),
                     )
                     - time.monotonic()
@@ -235,6 +275,7 @@ class Scheduler:
         lease = self.leases.get(name)
         if (
             not lease
+            or name in self.prefer_cpu
             or m.workers[name].get("cpu_only")
             or lease["device"] != "cpu"
             or self.switch.busy()
@@ -279,13 +320,101 @@ class Scheduler:
                 "reason", "GPU promotion deferred"
             )
 
+    async def recover(self, name):
+        # Only a service started by this scheduler can be recycled automatically.
+        m = self.manager
+        lease = self.leases.get(name)
+        now = time.monotonic()
+        if (
+            not lease
+            or name in m.transition
+            or name in m.draining
+            or m.metrics[name]["active"]
+            or m.metrics[name]["queued"]
+            or now < self.adaptive.probe_at.get(name, 0)
+            or now - self.start_times.get(name, 0) < 90
+            or self.adaptive.cooling(name)
+        ):
+            return
+        self.adaptive.probe_at[name] = now + 10
+        info = await m.inspect(name)
+        if (
+            self.leases.get(name) is not lease
+            or m.metrics[name]["active"]
+            or m.metrics[name]["queued"]
+            or name in m.draining
+        ):
+            return
+        if info["worker_state"] in ("offline", "failed"):
+            m.operations.record(name, "manager", "worker_exit")
+            self.adaptive.failed(name)
+            self.changed(name, {}, False)
+            return
+        if (
+            info["worker_state"] != "unreachable"
+            or not info.get("invocation")
+            or info["invocation"] != lease["id"]
+            or m.workers[name]["adapter"] != "python"
+        ):
+            self.adaptive.misses[name] = 0
+            return
+        self.adaptive.misses[name] += 1
+        if self.adaptive.misses[name] >= 3:
+            self.adaptive.failed(name)
+            m.operations.record(name, "manager", "unhealthy_recycle")
+            await m.manage(
+                {"target": name, "action": "stop", "expected_invocation": lease["id"]},
+                automatic=True,
+            )
+            self.adaptive.misses[name] = 0
+
+    async def preload(self, name):
+        m = self.manager
+        if (
+            name not in self.lanes
+            or name in self.leases
+            or name in m.draining
+            or m.transition
+            or self.switch.busy()
+            or self.switch.parked
+            or self.adaptive.cooling(name)
+            or self.lanes[name].locked()
+            or m.metrics[name]["queued"]
+        ):
+            return
+        try:
+            async with self.lanes[name]:
+                info = await m.inspect(name)
+                if (
+                    info["worker_state"] != "offline"
+                    or name in m.draining
+                    or self.switch.busy()
+                    or self.switch.parked
+                ):
+                    return
+                # Use ordinary hardware guards. Speculation must never displace a worker.
+                await m.manage(
+                    {
+                        "target": name,
+                        "action": "start",
+                        "device": "gpu",
+                        "if_free": True,
+                    },
+                    automatic=True,
+                )
+        except Exception:
+            logging.exception("Predictive start failed for %s", name)
+
     async def expire(self):
         if hasattr(self.manager, "frames"):
             self.manager.frames.expire()
         for n in list(self.leases):
-            if time.monotonic() - self.last[n] >= self.manager.workers[n][
-                "idle_seconds"
-            ] and time.monotonic() >= self.bulk_until.get(n, 0):
+            await self.recover(n)
+            if n not in self.leases:
+                continue
+            if time.monotonic() - self.last[n] >= self.idle_for(
+                n
+            ) and time.monotonic() >= self.bulk_until.get(n, 0):
                 await self.release(n)
             elif (
                 time.monotonic() >= self.retry_at.get(n, float("inf"))
@@ -303,6 +432,15 @@ class Scheduler:
             except TimeoutError:
                 try:
                     await self.expire()
+                    fleet = self.manager.fleet
+                    if self.manager.metrics[fleet]["active"]:
+                        sample = await self.manager.telemetry.native.read(
+                            self.manager.http, self.manager.url(fleet)
+                        )
+                        self.usage.rates(fleet, sample)
+                    await self.manager.operations.flush(
+                        self.usage.report(self.manager.workers)
+                    )
                 except Exception:
                     logging.getLogger(__name__).exception(
                         "Checking idle workers failed"
@@ -336,12 +474,33 @@ class Scheduler:
                 continue
             info = await m.inspect(name)
             state = info["worker_state"]
+            if job := current_job.get():
+                job["phase"] = info.get("stage") or self.waiting.get(name) or state
             if state == "ready" or (
                 state == "unloaded" and worker["kind"] == "transcription"
             ):
+                self.adaptive.misses[name] = 0
+                if info.get("rgb_packet"):
+                    self.adaptive.rgb.add(name)
+                else:
+                    self.adaptive.rgb.discard(name)
+                build = info.get("build")
+                if build and self.adaptive.builds.get(name) != build:
+                    self.adaptive.builds[name] = build
+                    self.adaptive.samples.pop(name, None)
+                    self.peaks.pop(name, None)
+                    self.persist_peaks()
                 return info["device"]
             if state in ("offline", "failed"):
+                if name in self.leases and not started:
+                    self.adaptive.failed(name)
+                    m.operations.record(name, "manager", "worker_exit")
+                    self.changed(name, {}, False)
+                if self.adaptive.cooling(name):
+                    raise Deferred(f"{name} startup paused after repeated failures")
                 if started:
+                    self.adaptive.failed(name)
+                    m.operations.record(name, "manager", "startup_exit")
                     raise Deferred(f"{name} failed to start. Check aimgr status {name}")
                 if worker["kind"] == "transcription":
                     # Do not repeatedly take the chat transition lock while Pi owns the card.
@@ -363,7 +522,11 @@ class Scheduler:
                             **(
                                 {"device": "cpu"}
                                 if worker["adapter"] == "python"
-                                and (self.switch.parked or self.switch.busy())
+                                and (
+                                    self.switch.parked
+                                    or self.switch.busy()
+                                    or name in self.prefer_cpu
+                                )
                                 else {}
                             ),
                         },
@@ -377,6 +540,7 @@ class Scheduler:
                     await asyncio.sleep(0.5)
                     continue
                 if result["code"]:
+                    self.adaptive.failed(name)
                     raise Deferred(result.get("error") or f"{name} start failed")
                 started = True
             await asyncio.sleep(0.25)
@@ -418,21 +582,18 @@ class Scheduler:
         stats = m.metrics[name]
         # One hour of mono 16 kHz FLAC can exceed 64 MiB. All reservations
         # still count towards the global background buffer budget.
+        path = canonical(request.path)
         if m.workers[name]["adapter"] == "python":
             limit = 16 * 2**20
-        elif request.path == "/transcribe_batch":
+        elif path == "/v1/transcription/batch":
             limit = 48 * 2**20
         else:
-            limit = (
-                128 * 2**20 if request.path == "/transcribe_segments" else 64 * 2**20
-            )
+            limit = 128 * 2**20 if path == "/v1/transcription/segments" else 64 * 2**20
         size = request.content_length
         if size is not None and size > limit:
             raise Deferred("Input too large", 413)
         reserve = size if size is not None else limit
-        batch = request.path.startswith("/v1/vision/") and request.path.endswith(
-            "/batch"
-        )
+        batch = path in WORKLOADS and path.endswith("/batch")
         bulk = request.headers.get("X-Aimgr-Profile") == "bulk"
         if batch:
             reserve, limit = limit, 64000
@@ -456,6 +617,7 @@ class Scheduler:
         self.buffered += reserve
         stats["queued"] += 1
         pending = True
+        job = current_job.get() or {}
         start = time.monotonic()
         try:
             async with AsyncExitStack() as stack:
@@ -469,13 +631,42 @@ class Scheduler:
                         if not body:
                             raise Deferred("Empty input", 400)
                         if batch:
+                            metadata = body
                             body = m.frames.resolve(body)
+                            packet_token = json.loads(metadata)["lease"]
                         await stack.enter_async_context(
                             self.slot(self.lanes[name], bulk)
                         )
                         stack.callback(self.waiting.pop, name, None)
+                        if name == "minilm":
+                            # Small one-off lookups avoid loading a GPU encoder.
+                            # Never evict an already warm worker to change placement.
+                            self.prefer_cpu.discard(name)
+                            if not bulk and len(body) <= 4096:
+                                try:
+                                    query = json.loads(body)
+                                    if (
+                                        isinstance(query, dict)
+                                        and query.get("precision", "fp32") == "fp32"
+                                        and isinstance(query.get("texts"), list)
+                                        and 1 <= len(query["texts"]) <= 4
+                                    ):
+                                        self.prefer_cpu.add(name)
+                                except (ValueError, RecursionError):
+                                    pass
+                        if batch:
+                            opts = json.loads(body.split(b"\n", 1)[0])
+                            self.adaptive.profiles[name] = shape(opts)
+                            self.persist_peaks()
+                            stack.callback(self.adaptive.profiles.pop, name, None)
                         while True:
+                            job["phase"] = "checking worker"
+                            cold = name not in self.leases
+                            t = time.monotonic()
                             device = await self.ready(name)
+                            if cold and name in self.leases:
+                                job["load"] = round(1000 * (time.monotonic() - t))
+                            job["phase"] = "waiting for slot"
                             if device != "gpu":
                                 break
                             revision = self.revisions[name]
@@ -522,9 +713,23 @@ class Scheduler:
                 if bulk and m.workers[name]["adapter"] == "python":
                     self.bulk_until[name] = time.monotonic() + 240
                 stats["last_wait_ms"] = round((time.monotonic() - start) * 1000)
+                self.adaptive.recent[name].append(time.monotonic())
+                if batch and name in self.adaptive.rgb:
+                    body = await m.frames.pixels(packet_token, body)
+                if (
+                    batch
+                    and bulk
+                    and (name, opts.get("next_worker"))
+                    in (("clip", "face"), ("face", "ocr"))
+                ):
+                    task = asyncio.create_task(self.preload(opts["next_worker"]))
+                    self.tasks.add(task)
+                    task.add_done_callback(self.tasks.discard)
                 with self.usage.request(name, label, device):
                     yield body
         finally:
+            if batch:
+                self.persist_peaks()
             self.buffered -= reserve
             if pending:
                 stats["queued"] -= 1
