@@ -8,12 +8,13 @@ import fcntl
 import json
 import os
 import re
+import socket
 import stat
 import subprocess
 import tempfile
 import time
 import uuid
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 
 # Older clients must contend for the very same inode during a rolling upgrade.
@@ -380,3 +381,203 @@ class ManagedOperation:
             return self.status()
         finally:
             os.close(descriptor)
+
+
+class RadianceOperation(ManagedOperation):
+    """Manage the pinned container through the engine's readiness and drain hooks.
+
+    Host policy lives with the GPU lock, detached operation record and service
+    manager. The engine supplies matches, ready, warmup, verify_release,
+    admission, flush_tails and status. Both installed and SSH workers use this
+    implementation.
+    """
+
+    def operation_complete(self, action, current):
+        if not current["pinned"]:
+            raise RuntimeError("container differs from the pinned backend")
+        if action == "start":
+            return current["ready"] and self.warmup.is_ready()
+        return not current["running"]
+
+    def service_state(self):
+        if unit := self.config.get("unit"):
+            return managed_service_state(unit, self.config["legacy_label"])
+        return None
+
+    def inspect(self):
+        output = inspect_container(self.config["container"], "backend")
+        if output is None:
+            return None
+        if len(output) > 2 * 1024 * 1024:
+            raise ValueError("oversized container inspection")
+        rows = json.loads(output)
+        if len(rows) != 1:
+            raise ValueError("unexpected container inspection")
+        return rows[0]
+
+    def port_occupied(self):
+        with socket.socket() as probe:
+            probe.settimeout(1)
+            return probe.connect_ex(("127.0.0.1", self.config["port"])) == 0
+
+    def start(self, deadline, *, gpu_lock_held=False):
+        self.record(stage="Verifying pinned release")
+        self.verify_release()
+        row = self.inspect()
+        if row and not self.matches(row):
+            raise RuntimeError("existing container differs from the pinned backend")
+        if row is None:
+            if self.port_occupied():
+                raise RuntimeError("backend port is occupied by another process")
+            # Keep the lock until the pinned worker is discoverable and ready.
+            lock = nullcontext() if gpu_lock_held else gpu_model_lock()
+            with lock:
+                self._start_pinned(deadline, row)
+        else:
+            self._start_pinned(deadline, row)
+
+    def _start_pinned(self, deadline, row):
+        if row is None:
+            require_managed_services_stopped(self.config["managed_services"], self.config["legacy_label"])
+            if unit := self.config.get("unit"):
+                if unit != "qwen38-radiance.service":
+                    raise ValueError("unrecognised worker service")
+                subprocess.run(["systemctl", "--user", "start", unit], check=True, timeout=60)
+                process = None
+                self.record(stage="Loading model and preparing GPU")
+            else:
+                # Older launchers created cache_root/logs with normal 0755 mode.
+                # Keep lifecycle logs inside our owner-only control directory;
+                # do not impose its private-directory contract on that old folder.
+                logdir = self.directory / "logs"
+                private_directory(logdir)
+                descriptor, name = tempfile.mkstemp(
+                    dir=logdir, prefix="pi-backend-", suffix=".log"
+                )
+                with os.fdopen(descriptor, "wb") as log:
+                    process = subprocess.Popen(
+                        [self.config["launcher"]],
+                        stdin=subprocess.DEVNULL,
+                        stdout=log,
+                        stderr=log,
+                        start_new_session=True,
+                    )
+                self.launch_process = process
+                self.record(stage="Loading model and preparing GPU", log_path=name)
+        elif not row["State"].get("Running"):
+            # The pinned production launcher uses --rm; do not reuse a stale stopped container.
+            raise RuntimeError(
+                "a stopped container remains; remove it through the host deployment tools"
+            )
+        else:
+            process = None
+            self.record(stage="Waiting for backend readiness")
+        while time.monotonic() < deadline:
+            row = self.inspect()
+            if row and not self.matches(row):
+                raise RuntimeError("started container differs from the pinned backend")
+            if row and row["State"].get("Running") and self.ready():
+                if self.config.get("admission_required"):
+                    self.require_admission_socket(row)
+                self.warmup.ensure(deadline, lambda: self.record(stage=self.warmup_stage))
+                return
+            if not row and self.config.get("unit"):
+                state = self.service_state()
+                if state["ActiveState"] in STOPPED_SERVICE_STATES:
+                    raise RuntimeError("Qwen3.8 service exited during startup. Check its journal.")
+            if process and process.poll() is not None and not row:
+                raise RuntimeError(
+                    "backend startup failed; see the recorded startup log on the host"
+                )
+            time.sleep(1)
+        raise TimeoutError("backend startup is still pending; use /backend status")
+
+    def same_instance(self, row):
+        current = self.inspect()
+        return (
+            current is not None
+            and current["Id"] == row["Id"]
+            and current["State"]["Running"]
+            and current["State"]["StartedAt"] == row["State"]["StartedAt"]
+            and self.matches(current)
+        )
+
+    def signal_sent(self, identity):
+        try:
+            return self.term_path.read_text(encoding="ascii") == identity
+        except FileNotFoundError:
+            return False
+
+    def signal_shutdown(self, row):
+        # A repeated TERM can interrupt vLLM's draining signal handler.
+        container_id = row["Id"]
+        descriptor, name = tempfile.mkstemp(dir=self.directory, prefix=".term-")
+        try:
+            with os.fdopen(descriptor, "w", encoding="ascii") as marker:
+                marker.write(container_id)
+            os.replace(name, self.term_path)
+        finally:
+            Path(name).unlink(missing_ok=True)
+        result = subprocess.run(
+            ["podman", "kill", "--signal", "TERM", container_id],
+            capture_output=True,
+            timeout=10,
+            check=False,
+        )
+        if result.returncode:
+            raise RuntimeError("graceful shutdown signal could not be delivered")
+
+    def begin_shutdown(self, row, deadline, *, wait_idle=False):
+        if self.signal_sent(row["Id"]):
+            return
+        self.record(stage="Waiting for active requests to finish before flushing caches")
+        try:
+            while True:
+                try:
+                    self.set_admission(row, admit=False)
+                    break
+                except self.admission_busy:
+                    if not wait_idle:
+                        raise
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError("active requests have not finished; backend left running") from None
+                    time.sleep(0.5)
+            if not self.same_instance(row):
+                raise RuntimeError("backend changed during shutdown; replacement left running")
+            self.record(flushed_chats=self.flush_tails(row, deadline=deadline))
+            if not self.same_instance(row):
+                raise RuntimeError("backend changed during shutdown; replacement left running")
+            if time.monotonic() >= deadline:
+                raise TimeoutError("snapshot preparation exceeded the shutdown deadline")
+            self.record(stage="Graceful shutdown; draining cache writes")
+            self.signal_shutdown(row)
+        except self.admission_busy:
+            raise
+        except BaseException as error:
+            try:
+                if not self.signal_sent(row["Id"]) and self.same_instance(row):
+                    self.set_admission(row, admit=True)
+            except (OSError, ValueError, KeyError, TypeError, RuntimeError, subprocess.SubprocessError) as reopen_error:
+                error.add_note(f"Admission could not be reopened: {reopen_error}")
+            raise
+
+    def stop(self, deadline):
+        row = self.inspect()
+        if row is None or not row["State"].get("Running"):
+            return
+        if not self.matches(row):
+            raise RuntimeError(
+                "refusing to stop a container outside the pinned deployment"
+            )
+        self.begin_shutdown(row, deadline, wait_idle=True)
+        container_id = row["Id"]
+        while time.monotonic() < deadline:
+            current = self.inspect()
+            if (
+                current is None
+                or current["Id"] != container_id
+                or not current["State"].get("Running")
+            ):
+                return
+            time.sleep(0.5)
+        raise TimeoutError("graceful shutdown is still pending; no force-kill was sent")
