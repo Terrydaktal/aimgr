@@ -88,11 +88,24 @@ aimgr tunnel status
 
 ### How commands reach the manager
 
-The desktop sends worker administration requests as JSON over SSH to the AI host's
-`aimgr request` command. It reuses the SSH control socket when available and
-can open an independent SSH connection when the tunnel is down. On the AI host,
-`aimgr` uses the private socket at `$XDG_RUNTIME_DIR/aimgr/control.sock`.
-Model requests travel through the HTTP gateway.
+Pi and the desktop CLI check `GET /v1/manager/health` for `worker_control: true`
+before using the worker API. They verify that the shared SSH master owns
+the desktop listener before sending a command. SSH authenticates the tunnel.
+The HTTP API requires no token or pairing.
+
+Both ends bind to `127.0.0.1:18000`. **Any process that can reach either
+loopback endpoint can read detailed status and control workers.** Keep the
+listener and the SSH forward on loopback. The manager rejects browser-origin
+requests and still checks GPU availability and release compatibility.
+
+When the tunnel is unavailable or the manager lacks the worker API, existing
+commands keep using SSH. Alternate hosts and dedicated forwards also retain
+their SSH path. The client never retries a submitted HTTP command over SSH.
+If a switch is interrupted, check status before repeating it.
+
+For recovery, `aimgr request` sends
+JSON over SSH to the private socket at `$XDG_RUNTIME_DIR/aimgr/control.sock`
+on the AI host. Local administration on that host also uses this socket.
 
 The desktop-only `tunnel` command controls the local user service. Stopping or
 restarting it interrupts clients sharing port 18000. The desktop-only `llm cache`
@@ -217,7 +230,7 @@ paths, prompts, audio, images, lease keys and chat identifiers are excluded.
 Use `http://127.0.0.1:18000` on the AI host or through the desktop SSH tunnel.
 The [route table](gateway/api_routes.py) also accepts older client URLs and
 maps them to the same handlers without redirecting or resending uploads.
-Chat operations depend on the selected engine. Worker administration uses the CLI.
+Chat operations depend on the selected engine. The CLI uses the worker routes below.
 
 Use `GET /v1/manager/health` to check the gateway even when no model is loaded.
 `GET /v1/manager/workers` returns a `workers` object keyed by worker name, with
@@ -293,11 +306,6 @@ These counts exclude queues internal to an engine. Reading the snapshot never st
 a worker or changes its priority.
 
 ### Worker administration
-
-Both ends bind to `127.0.0.1:18000`. **Any process that can reach either
-loopback endpoint can read detailed status and control workers.** Keep the
-listener and the SSH forward on loopback. The manager rejects browser-origin
-requests and still checks GPU availability and release compatibility.
 
 Worker POST routes accept an empty body or a JSON object of up to 4096 bytes.
 Load accepts `if_free`

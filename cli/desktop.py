@@ -70,7 +70,9 @@ PATHS
     checkout for cache inspection. It defaults to the sibling inference folder.
 
 SECURITY NOTES
-    Worker requests use SSH and the remote private control socket. Stopping or
+    Worker controls use the shared SSH tunnel. Any process with access to
+    either loopback endpoint can manage workers. Keep both ends bound to
+    127.0.0.1. The private socket remains available via aimgr request. Stopping or
     restarting the tunnel interrupts every client sharing port 18000.
 
 EXIT STATUS
@@ -135,12 +137,11 @@ def cache(argv):
     return kv_cache.main(argv, prog=prog)
 
 
-def worker(argv):
-    args = control.parse_args(argv or ["overview"])
+def remote_request():
     runtime = Path(os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}"))
     # OpenSSH reuses the service's master when present. A stopped tunnel still
     # permits an independent SSH control connection to the same host.
-    cmd = [
+    return [
         "/usr/bin/ssh",
         "-T",
         "-o",
@@ -154,6 +155,17 @@ def worker(argv):
         "ai",
         "~/.local/bin/aimgr request",
     ]
+
+
+def worker(argv):
+    from cli import worker_http
+
+    args = control.parse_args(argv or ["overview"])
+    if ((args.action == "current" or
+         (args.action in worker_http.OPERATIONS and args.target != "all"))
+            and worker_http.available()):
+        return worker_http.run(vars(args))
+    cmd = remote_request()
     # The remote command is constant. Send user-supplied values only on stdin.
     payload = None if args.action == "request" else json.dumps(vars(args)).encode()
     overview = args.action == "overview"

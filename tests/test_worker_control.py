@@ -1,6 +1,7 @@
 """Exercise loopback worker operations without touching the real tunnel or GPU."""
 
 import asyncio
+import socket
 from unittest.mock import AsyncMock
 
 import aiohttp
@@ -8,9 +9,34 @@ from aiohttp import web
 from aiohttp.test_utils import TestServer
 import pytest
 
+from cli import worker_http
+import desktop
 import gateway
 
 BASE = "/v1/manager/workers"
+
+
+def test_old_manager_uses_ssh(monkeypatch, tmp_path):
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path))
+    calls = []
+
+    async def old_manager(request):
+        calls.append((request.method, request.path))
+        return web.json_response({"api": 1, "ok": True})
+
+    async def exercise():
+        app = web.Application()
+        app.router.add_route("*", "/{path:.*}", old_manager)
+        async with TestServer(app) as server:
+            monkeypatch.setattr(worker_http, "PORT", server.port)
+            worker_http.master().parent.mkdir()
+            with socket.socket(socket.AF_UNIX) as master:
+                master.bind(str(worker_http.master()))
+                master.listen(1)
+                assert not await asyncio.to_thread(worker_http.available)
+        assert calls == [("GET", "/v1/manager/health")]
+
+    asyncio.run(exercise())
 
 
 def test_worker_api(monkeypatch, tmp_path):
@@ -39,6 +65,7 @@ def test_worker_api(monkeypatch, tmp_path):
         app = manager.app()
         app.middlewares.append(check_headers)
         async with TestServer(app) as server, aiohttp.ClientSession() as http:
+            monkeypatch.setattr(worker_http, "PORT", server.port)
             url = str(server.make_url(BASE + "/qwen4"))
             async with http.get(url) as response:
                 assert response.status == 200
@@ -65,6 +92,34 @@ def test_worker_api(monkeypatch, tmp_path):
             async with http.post(url + "/load", json={"pad": "a" * 4100}) as response:
                 assert response.status == 413
             execute.assert_not_called()
+
+            # Both local sockets belong to this test process, just as the real
+            # OpenSSH master owns its control socket and forwarding listener.
+            worker_http.master().parent.mkdir()
+            with socket.socket(socket.AF_UNIX) as master:
+                master.bind(str(worker_http.master()))
+                master.listen(32)
+                assert await asyncio.to_thread(worker_http.available)
+                assert not worker_http.available("different-host")
+                assert not worker_http.available(control_socket=tmp_path / "other")
+                for op in ("drain", "resume", "start", "stop"):
+                    assert await asyncio.to_thread(desktop.main, [op, "qwen4"]) == 0
+                    assert ("qwen4" in manager.draining) == (op == "drain")
+                assert [c.args[0]["action"] for c in execute.await_args_list] == ["load", "unload"]
+                manager.metrics["qwen4"]["active"] = 1
+                assert await asyncio.to_thread(desktop.main, ["unload", "qwen4"]) == 75
+                manager.metrics["qwen4"]["active"] = 0
+                assert execute.await_count == 2
+                pins = dict(contract=gateway.digest(manager.cfg["contract"]),
+                            profiles=gateway.digest(manager.cfg["profiles"]))
+                for req in (dict(action="handoff", target="qwen4", start_service=True, if_free=True),
+                            dict(action="unload", target="qwen4"), dict(action="current", target="current"),
+                            *(dict(action="legacy", target="qwen38", operation=op)
+                              for op in ("status", "start", "stop"))):
+                    assert await asyncio.to_thread(worker_http.run, {**pins, **req}) == 0
+                    received = execute.await_args.args[0]
+                    assert req.items() <= received.items()
+                assert execute.await_count == 8
 
     asyncio.run(exercise())
 
@@ -100,3 +155,14 @@ def test_disconnect_does_not_cancel_admitted_change():
         assert not manager.jobs
 
     asyncio.run(scenario())
+
+
+def test_refuse_unverified_tunnel(tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path))
+    worker_http.master().parent.mkdir()
+    with socket.socket(socket.AF_UNIX) as master:
+        master.bind(str(worker_http.master()))
+        master.listen(1)
+        monkeypatch.setattr(worker_http, "PORT", 0)
+        with pytest.raises(ValueError, match="listener"):
+            worker_http.verify_tunnel()
