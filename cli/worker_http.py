@@ -17,16 +17,21 @@ OPERATIONS = {"load", "unload", "drain", "resume", "start", "stop", "status", "h
 
 
 def master():
-    return Path(os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")) / "aimgr-tunnel/ssh"
+    return (
+        Path(os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}"))
+        / "aimgr-tunnel/ssh"
+    )
 
 
-def available(host="ai", control_socket=None):
+def available(host="ai", control_socket=None, *, connection=None):
     """Keep older managers on SSH until they advertise the worker routes."""
-    if (host not in ("ai", "lewis@ai")
-            or (control_socket and Path(control_socket) != master())
-            or not master().is_socket()):
+    if (
+        host not in ("ai", "lewis@ai")
+        or (control_socket and Path(control_socket) != master())
+        or not master().is_socket()
+    ):
         return False
-    conn = http.client.HTTPConnection("127.0.0.1", PORT, timeout=0.5)
+    conn = connection or http.client.HTTPConnection("127.0.0.1", PORT, timeout=0.5)
     try:
         conn.request("GET", "/v1/manager/health")
         response = conn.getresponse()
@@ -37,7 +42,8 @@ def available(host="ai", control_socket=None):
     except (OSError, http.client.HTTPException, ValueError, RecursionError):
         return False
     finally:
-        conn.close()
+        if connection is None:
+            conn.close()
 
 
 def verify_tunnel():
@@ -45,12 +51,19 @@ def verify_tunnel():
     with socket.socket(socket.AF_UNIX) as peer:
         peer.settimeout(2)
         peer.connect(str(master()))
-        pid, uid, _ = struct.unpack("3i", peer.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+        pid, uid, _ = struct.unpack(
+            "3i", peer.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12)
+        )
     if uid != os.getuid():
         raise ValueError("Unexpected aimgr tunnel owner")
     with open("/proc/net/tcp", encoding="ascii") as stream:
-        listeners = {f"socket:[{row[9]}]" for line in stream if (row := line.split())
-                     and row[1] == f"0100007F:{PORT:04X}" and row[3] == "0A"}
+        listeners = {
+            f"socket:[{row[9]}]"
+            for line in stream
+            if (row := line.split())
+            and row[1] == f"0100007F:{PORT:04X}"
+            and row[3] == "0A"
+        }
     if len(listeners) == 1:
         for fd in Path(f"/proc/{pid}/fd").iterdir():
             try:
@@ -74,7 +87,9 @@ def route(req):
     if action == "legacy":
         action = req["operation"]
         if action == "status":
-            return path + "?" + urlencode({"view": "legacy", "contract": req["contract"]}), None
+            return path + "?" + urlencode(
+                {"view": "legacy", "contract": req["contract"]}
+            ), None
         if action not in ("start", "stop"):
             raise ValueError("Unsupported legacy operation")
         body.update(mode="legacy", contract=req["contract"])
@@ -86,30 +101,43 @@ def route(req):
     elif action in ("status", "health"):
         return path + "?view=control", None
     elif action in ("start", "load"):
-        body.update({k: req[k] for k in ("if_free", "device") if req.get(k) is not None})
+        body.update(
+            {k: req[k] for k in ("if_free", "device") if req.get(k) is not None}
+        )
     elif action not in OPERATIONS:
         raise ValueError("Unsupported worker operation")
     op = {"start": "load", "stop": "unload"}.get(action, action)
     return f"{path}/{op}", body
 
 
-def run(req):
+def run(req, *, connection=None):
     path, body = route(req)
-    conn = http.client.HTTPConnection("127.0.0.1", PORT, timeout=2300)
+    conn = connection or http.client.HTTPConnection("127.0.0.1", PORT, timeout=2300)
     try:
-        conn.connect()
+        conn.timeout = 2300
+        if conn.sock is None:
+            conn.connect()
+        else:
+            conn.sock.settimeout(conn.timeout)
         verify_tunnel()
         headers = {"Content-Type": "application/json"} if body is not None else {}
-        conn.request("GET" if body is None else "POST", path,
-                     None if body is None else json.dumps(body), headers)
+        conn.request(
+            "GET" if body is None else "POST",
+            path,
+            None if body is None else json.dumps(body),
+            headers,
+        )
         response = conn.getresponse()
         raw = response.read(262145)
         if len(raw) > 262144:
             raise ValueError("Oversized aimgr response")
         data = json.loads(raw)
         code = data.get("code") if isinstance(data, dict) else None
-        if (type(code) is not int or not 0 <= code <= 255
-                or (code == 0) != (response.status == 200)):
+        if (
+            type(code) is not int
+            or not 0 <= code <= 255
+            or (code == 0) != (response.status == 200)
+        ):
             raise ValueError(f"Unexpected aimgr response (HTTP {response.status})")
     except http.client.HTTPException as exc:
         raise RuntimeError("aimgr response interrupted. Check worker status.") from exc

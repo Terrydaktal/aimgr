@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Desktop entry point for the aimgr worker, cache and tunnel commands."""
 
+import http.client
 import json
 import os
 import subprocess
@@ -15,6 +16,8 @@ HELP = """NAME
 SYNOPSIS
     aimgr [overview | status | health | metrics | telemetry] [WORKER]
     aimgr usage [WORKER]
+    aimgr queue|scheduling|capabilities|events [--json]
+    aimgr cancel JOB_ID [--json]
     aimgr doctor|jobs|models|releases|gpu|history|logs|benchmark [WORKER] [--json]
     aimgr storage [--json]
     aimgr watch [WORKER] [--once] [--interval SECONDS]
@@ -115,14 +118,17 @@ def cache(argv):
         print(vllm_help(prog), end="")
         return 0
 
-    src = (
-        Path(os.environ.get("INFERENCE_ROOT", root)).expanduser()
-        / "src"
-    )
+    src = Path(os.environ.get("INFERENCE_ROOT", root)).expanduser() / "src"
     adapters = ("kv_cache_store", "radiance_cache_audit", "radiance_memory")
-    legacy = Path(os.environ.get("QWEN38_ROOT", root.parent / "qwen3.8-r9700")).expanduser()
+    legacy = Path(
+        os.environ.get("QWEN38_ROOT", root.parent / "qwen3.8-r9700")
+    ).expanduser()
     for name in adapters:
-        folder = src if name == "kv_cache_store" or "INFERENCE_ROOT" in os.environ else legacy / "src"
+        folder = (
+            src
+            if name == "kv_cache_store" or "INFERENCE_ROOT" in os.environ
+            else legacy / "src"
+        )
         path = folder / "qwen_r9700_lab" / f"{name}.py"
         if not path.is_file():
             print(
@@ -161,10 +167,17 @@ def worker(argv):
     from cli import worker_http
 
     args = control.parse_args(argv or ["overview"])
-    if ((args.action == "current" or
-         (args.action in worker_http.OPERATIONS and args.target != "all"))
-            and worker_http.available()):
-        return worker_http.run(vars(args))
+    if args.action == "current" or (
+        args.action in worker_http.OPERATIONS and args.target != "all"
+    ):
+        connection = http.client.HTTPConnection(
+            "127.0.0.1", worker_http.PORT, timeout=0.5
+        )
+        try:
+            if worker_http.available(connection=connection):
+                return worker_http.run(vars(args), connection=connection)
+        finally:
+            connection.close()
     cmd = remote_request()
     # The remote command is constant. Send user-supplied values only on stdin.
     payload = None if args.action == "request" else json.dumps(vars(args)).encode()
@@ -186,6 +199,14 @@ def main(argv=None):
         from cli.commands.operations import COMMANDS
         from cli.commands.operations import main as operate
 
+        from cli.commands import manager
+
+        if (
+            argv
+            and argv[0] in manager.COMMANDS
+            and not {"--help", "-h"}.intersection(argv)
+        ):
+            return manager.main(argv)
         if argv and argv[0] in COMMANDS:
             return operate(argv, control.overview)
         if argv[:1] == ["cache"]:

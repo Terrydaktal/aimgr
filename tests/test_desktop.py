@@ -95,7 +95,8 @@ def test_reject_invalid_actions(commands):
     assert commands == []
 
 
-def test_return_code_and_no_retry(monkeypatch):
+def test_return_code_and_no_retry(monkeypatch, tmp_path):
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path))
     attempts = []
 
     def fail(cmd, **kwargs):
@@ -179,13 +180,34 @@ def test_cache_runs_with_only_engine_adapters(tmp_path):
 
     package = tmp_path / "src/qwen_r9700_lab"
     package.mkdir(parents=True)
-    for name in ("__init__", "kv_cache_store", "radiance_cache_audit", "radiance_memory"):
-        root = registry.ROOT if name in ("__init__", "kv_cache_store") else registry.checkout("QWEN38_ROOT", "qwen3.8-r9700")
-        shutil.copyfile(root / "src/qwen_r9700_lab" / f"{name}.py", package / f"{name}.py")
+    for name in (
+        "__init__",
+        "kv_cache_store",
+        "radiance_cache_audit",
+        "radiance_memory",
+    ):
+        root = (
+            registry.ROOT
+            if name in ("__init__", "kv_cache_store")
+            else registry.checkout("QWEN38_ROOT", "qwen3.8-r9700")
+        )
+        shutil.copyfile(
+            root / "src/qwen_r9700_lab" / f"{name}.py", package / f"{name}.py"
+        )
     result = subprocess.run(
-        [sys.executable, str(Path(desktop.__file__)), "llm", "cache", "invalid-command"],
+        [
+            sys.executable,
+            str(Path(desktop.__file__)),
+            "llm",
+            "cache",
+            "invalid-command",
+        ],
         env={**os.environ, "INFERENCE_ROOT": str(tmp_path), "PYTHONPATH": ""},
-        cwd=tmp_path, capture_output=True, text=True, timeout=10, check=False,
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=False,
     )
     assert result.returncode == 2
     assert "invalid choice" in result.stderr
