@@ -234,6 +234,11 @@ OpenAI clients can continue to use `/v1/models`, `/v1/chat/completions` and
 | GET | `/v1/manager/health` | Check aimgr and its uptime |
 | GET | `/v1/manager/scheduling` | Inspect workload queues, GPU handover and admission policy |
 | GET | `/v1/manager/workers` | List models and check each worker’s state |
+| GET | `/v1/manager/workers/{worker}` | Inspect one worker without probing the others |
+| POST | `/v1/manager/workers/{worker}/load` | Start the worker subject to GPU admission |
+| POST | `/v1/manager/workers/{worker}/unload` | Stop an idle worker |
+| POST | `/v1/manager/workers/{worker}/drain` | Block new work while existing requests finish |
+| POST | `/v1/manager/workers/{worker}/resume` | Reopen admission |
 | GET | `/v1/manager/telemetry` | Read hardware and worker counters. Add `?detail=workers` for lifecycle state |
 | GET | `/v1/manager/telemetry/stream` | Subscribe to telemetry updates |
 | GET | `/v1/chat/health` | Check the serving chat engine |
@@ -286,6 +291,22 @@ Use `GET /v1/manager/scheduling` for the shared GPU. Its read-only
 queued gateway requests, waits and transitions, and the configured queue limits.
 These counts exclude queues internal to an engine. Reading the snapshot never starts
 a worker or changes its priority.
+
+### Worker administration
+
+Both ends bind to `127.0.0.1:18000`. **Any process that can reach either
+loopback endpoint can read detailed status and control workers.** Keep the
+listener and the SSH forward on loopback. The manager rejects browser-origin
+requests and still checks GPU availability and release compatibility.
+
+Worker POST routes accept an empty body or a JSON object of up to 4096 bytes.
+Load accepts `if_free`
+for chat or `device` for Python workers. Pi also supplies release hashes in
+`pinned` mode or the legacy contract hash in `legacy` mode. A plain GET
+returns filtered fields. Detailed GET views include `?view=current`
+on the collection, `?view=control` on one worker and `?view=legacy&contract=…`
+on Qwen3.8. Control responses carry the manager exit `code` and optional
+`report` and `error`. HTTP 409 preserves busy codes 75 and 76.
 
 ### Sharing images between workers
 
@@ -350,6 +371,8 @@ The manager owns the hardware sampler and its tests. The cache probe lives in `s
 ```
 
 Pi can live alongside these checkouts or in `~/repos/pi-client`. Its launcher code is in `launchers/radiance/`. Whisper remains in `transcription-server`.
+
+Pi installs independently. Its standalone worker client uses the same v1 routes as the desktop CLI. HTTP and the recovery socket share admission checks and the `urn:aimgr:control:v1` schema. Older clients may omit the schema. Unknown versions are rejected before dispatch.
 
 Use `python3 registry.py --sync-client` to export qualified release pins to a Pi checkout. Run `python3 tools/link_workspace.py` only for integration tests and engine development. The manager's source deployer reads each worker from its own repository. You can override the default sibling directories with `IMAGE_INFERENCE_ROOT`, `TEXT_INFERENCE_ROOT`, `QWEN38_ROOT`, `QWEN4_ROOT` and `COHERENCE_PI_CLIENT_ROOT`.
 

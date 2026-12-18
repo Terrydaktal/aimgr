@@ -556,7 +556,7 @@ def test_workload_routes_and_aliases(manager):
 
     pairs = set(routes(manager.workers))
     public = {(method, path) for method, path in pairs if path not in ALIASES}
-    assert len(public) == 37
+    assert len(public) == 42
     assert ("GET", "/v1/manager/scheduling") in public
     assert ("POST", "/v1/manager/scheduling") not in pairs
     assert all(path.startswith("/v1/") and "vision" not in path for _, path in public)

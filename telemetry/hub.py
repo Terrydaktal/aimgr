@@ -41,6 +41,15 @@ class Hub:
         self.slow = {}
         self.worker_probe = None
 
+    @staticmethod
+    def public_worker(info):
+        # Never expose unit names, paths, model arguments or diagnostic text.
+        fields = ("kind", "device", "state", "worker_state", "in_flight", "waiting",
+                  "build", "engine_version", "config_fingerprint", "model_revision", "loading_ms")
+        if not isinstance(info, dict):
+            return {"state": "unreachable"}
+        return {key: info[key] for key in fields if key in info}
+
     async def worker_status(self):
         # Only explicit status requests need systemd and worker probes. Share
         # concurrent lookups without making the sensor stream poll services.
@@ -55,13 +64,7 @@ class Hub:
             mgr.unit_info("diarise-archive.service"),
             return_exceptions=True,
         )
-        # Never expose unit names, paths, model arguments or diagnostic text.
-        fields = ("kind", "device", "state", "worker_state", "in_flight", "waiting", "build","engine_version","config_fingerprint","model_revision","loading_ms")
-        rows = {
-            name: {key: info[key] for key in fields if key in info}
-            if isinstance(info, dict) else {"state": "unreachable"}
-            for name, info in zip(mgr.workers, results)
-        }
+        rows = {name: self.public_worker(info) for name, info in zip(mgr.workers, results)}
         archive = results[-1]
         if isinstance(archive, dict) and archive.get("ActiveState") == "active":
             try:

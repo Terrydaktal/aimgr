@@ -3,6 +3,8 @@
 MANAGER_SCHEDULING = "/v1/manager/scheduling"
 MANAGER_HEALTH = "/v1/manager/health"
 WORKERS = "/v1/manager/workers"
+WORKER = WORKERS + "/{worker}"
+WORKER_ACTIONS = {WORKER + "/" + op: op for op in ("load", "unload", "drain", "resume")}
 TELEMETRY = "/v1/manager/telemetry"
 STREAM = TELEMETRY + "/stream"
 CHAT_HEALTH = "/v1/chat/health"
@@ -103,12 +105,14 @@ def routes(workers):
         MANAGER_HEALTH,
         MANAGER_SCHEDULING,
         WORKERS,
+        WORKER,
         TELEMETRY,
         STREAM,
         SCHEDULING,
         IMAGES + "capabilities",
     }
     post = {
+        *WORKER_ACTIONS,
         *CHAT,
         *LEGACY,
         *NATIVE,

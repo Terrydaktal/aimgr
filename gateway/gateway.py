@@ -35,6 +35,7 @@ from api_routes import (
     STREAM,
     TELEMETRY,
     WORKERS,
+    WORKER_ACTIONS,
     WORKLOADS,
     canonical,
     routes,
@@ -100,6 +101,35 @@ async def execute(req):
         "report": json.loads(out) if out else None,
         "error": err.decode(errors="replace")[:1024] if process.returncode else None,
     }
+
+
+def worker_request(name, action, options):
+    """Build a private control request. The caller cannot override the route."""
+    if not isinstance(options, dict):
+        raise ValueError("Expected an object")
+    args = dict(options)
+    mode = args.pop("mode", "worker")
+    allowed = {"schema"}
+    if mode == "worker":
+        if action == "load":
+            allowed.update(("device", "if_free"))
+    elif mode == "pinned" and action in ("load", "unload"):
+        if not {"contract", "profiles"} <= args.keys():
+            raise ValueError("Missing release pins")
+        allowed.update(("contract", "profiles"))
+        if action == "load":
+            action = "handoff"
+            allowed.update(("if_free", "start_service"))
+    elif mode == "legacy" and action in ("load", "unload"):
+        allowed.add("contract")
+    else:
+        raise ValueError("Unsupported worker operation")
+    if args.keys() - allowed:
+        raise ValueError("Unexpected worker options")
+    if mode == "legacy":
+        args["operation"] = "start" if action == "load" else "stop"
+        action = "legacy"
+    return {"action": action, "target": name, **args}
 
 
 class Manager:
@@ -183,6 +213,8 @@ class Manager:
         ):
             return error("Unsupported encoding", 400)
         path = canonical(request.path)
+        if path.startswith(WORKERS + "/") or (path == WORKERS and "view" in request.query):
+            return await self.worker_control(request)
         if path in FRAME_ACTIONS:
             return await self.frames.handle(request, self.workers, FRAME_ACTIONS[path])
         if path == RESUME:
@@ -221,6 +253,7 @@ class Manager:
                 {
                     "ok": True,
                     "api": 1,
+                    "worker_control": True,
                     "build": HERE.name,
                     "uptime_seconds": int(time.monotonic() - self.started),
                 },
@@ -294,6 +327,69 @@ class Manager:
                 )
                 return response
         return await self.dispatch(request, path, name, body)
+
+    async def worker_control(self, request):
+        """Limit HTTP to the worker operations selected by the route."""
+        name = request.match_info.get("worker")
+        view = request.query.get("view")
+        no_store = {"Cache-Control": "no-store"}
+        if name is not None and name not in self.workers:
+            return error("Unknown worker", 404)
+        if request.method == "GET" and name and view is None:
+            (info,) = await asyncio.gather(self.inspect(name), return_exceptions=True)
+            worker = self.workers[name]
+            return web.json_response({
+                "name": name, "model": worker["model"], "kind": worker["kind"],
+                "device": worker["device"], **self.telemetry.public_worker(info),
+            }, headers=no_store)
+
+        if "Sec-Fetch-Site" in request.headers:
+            return error("Browser management requests are disabled", 403)
+        try:
+            if request.method == "GET":
+                if request.can_read_body:
+                    raise ValueError("Unexpected GET body")
+                if name is None and view == "current":
+                    req = {"action": "current", "target": "current"}
+                elif name and view == "control":
+                    req = {"action": "status", "target": name}
+                elif name == self.legacy and view == "legacy":
+                    req = {"action": "legacy", "target": name, "operation": "status",
+                           "contract": request.query.get("contract")}
+                else:
+                    raise ValueError("Unknown worker view")
+            else:
+                if request.query:
+                    raise ValueError("Worker changes do not accept query parameters")
+                action = WORKER_ACTIONS[request.match_info.route.resource.canonical]
+                options = {}
+                if request.can_read_body:
+                    if request.content_type != "application/json":
+                        return error("Expected application/json", 415)
+                    raw = bytearray()
+                    async for chunk in request.content.iter_chunked(4097):
+                        raw.extend(chunk)
+                        if len(raw) > 4096:
+                            return error("Control request too large", 413)
+                    options = json.loads(raw)
+                req = worker_request(name, action, options)
+            # A disconnected HTTP client must not cancel an admitted GPU switch.
+            task = asyncio.create_task(self.manage(req))
+            self.jobs.add(task)
+            task.add_done_callback(self._control_done)
+            result = await asyncio.shield(task)
+        except (ValueError, RecursionError) as exc:
+            return web.json_response({"code": 2, "error": str(exc)[:256]}, status=400, headers=no_store)
+        except (RuntimeError, OSError):
+            return web.json_response({"code": 2, "error": "Worker control unavailable"},
+                                     status=503, headers=no_store)
+        status = {0: 200, 75: 409, 76: 409}.get(result["code"], 503)
+        return web.json_response(result, status=status, headers=no_store)
+
+    def _control_done(self, task):
+        self.jobs.discard(task)
+        if not task.cancelled():
+            task.exception()
 
     async def chat_scheduling(self, request, name):
         """Bridge small answer lease messages without admitting a generation."""
@@ -634,6 +730,9 @@ class Manager:
             type(req[k]) is not bool for k in ("if_free", "start_service") if k in req
         ):
             raise ValueError("Invalid control request")
+        # Existing unversioned clients use the original v1 dialect.
+        if req.get("schema", "urn:aimgr:control:v1") != "urn:aimgr:control:v1":
+            raise ValueError("Unsupported aimgr control schema")
         action, name = req["action"], req.get("target", "all")
         if req.get("device") is not None and (
             req["device"] not in ("auto", "gpu", "cpu")
@@ -702,13 +801,13 @@ class Manager:
             raise ValueError("Specify a worker and a supported action")
         if action == "flush" and not self.adapters[name].flush:
             raise ValueError("Standalone flush requires a running Qwen3.8 worker")
-        if action in ("handoff", "legacy"):
+        if action in ("handoff", "legacy") or (action == "unload" and "contract" in req):
             if name not in self.cfg["profiles"] or (
                 action == "legacy" and name != self.legacy
             ):
                 raise ValueError("Invalid Pi target")
             if req.get("contract") != digest(self.cfg["contract"]) or (
-                action == "handoff"
+                action != "legacy"
                 and req.get("profiles") != digest(self.cfg["profiles"])
             ):
                 raise ValueError(

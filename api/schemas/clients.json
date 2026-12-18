@@ -1,7 +1,7 @@
 {
     "pi": {
-        "GET": ["/v1/chat/health", "/v1/chat/scheduling", "/v1/chat/models", "/v1/chat/stats", "/v1/chat/sessions", "/v1/manager/telemetry", "/v1/manager/telemetry/stream"],
-        "POST": ["/v1/chat/resume", "/v1/chat/completions", "/v1/chat/scheduling", "/v1/chat/cache/preview", "/v1/chat/cache/prefetch-snapshot", "/v1/chat/prepare-compaction", "/v1/chat/cache/check-reuse", "/v1/chat/tokenize", "/v1/chat/warm-tool-grammar"]
+        "GET": ["/v1/chat/health", "/v1/chat/scheduling", "/v1/chat/models", "/v1/chat/stats", "/v1/chat/sessions", "/v1/manager/telemetry", "/v1/manager/telemetry/stream", "/v1/manager/workers", "/v1/manager/workers/{worker}"],
+        "POST": ["/v1/chat/resume", "/v1/chat/completions", "/v1/chat/scheduling", "/v1/chat/cache/preview", "/v1/chat/cache/prefetch-snapshot", "/v1/chat/prepare-compaction", "/v1/chat/cache/check-reuse", "/v1/chat/tokenize", "/v1/chat/warm-tool-grammar", "/v1/manager/workers/{worker}/load", "/v1/manager/workers/{worker}/unload"]
     },
     "iris": {
         "GET": ["/v1/images/capabilities", "/v1/manager/workers", "/v1/manager/telemetry"],

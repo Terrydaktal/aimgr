@@ -150,6 +150,7 @@ def test_pins_and_allowlist():
     assert len({w["port"] for w in cfg["workers"].values()}) == len(cfg["workers"])
     for request in (
         {"action": "handoff", "target": "qwen4", "contract": "old"},
+        {"action": "current", "schema": "urn:aimgr:control:v2"},
         {"action": "start", "target": "unknown"},
         {"action": "guard", "target": "qwen4"},
     ):
