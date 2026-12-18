@@ -1,6 +1,7 @@
 """Lifecycle tests with simulated service identities and real HTTP clients."""
 
 import asyncio
+import json
 
 import aiohttp
 import gateway
@@ -53,37 +54,40 @@ def manager(monkeypatch):
     return m
 
 
-def test_shared_vision_batch(manager):
+@pytest.mark.parametrize("prefix,upload", [
+    ("/v1/images/", "upload"), ("/v1/frames/", "upload"), ("/v1/vision/", "frames"),
+])
+def test_shared_frame_batch(manager, prefix, upload):
     async def scenario():
         app = web.Application()
 
         async def echo(req):
             return web.Response(body=await req.read())
 
-        path = "/v1/vision/clip/batch"
-        app.router.add_post(path, echo)
+        app.router.add_post("/infer/batch", echo)
         async with (
             TestServer(app) as worker,
             TestServer(manager.app()) as proxy,
             aiohttp.ClientSession() as client,
         ):
             manager.workers["clip"]["port"] = worker.port
-            url = lambda suffix: proxy.make_url("/v1/vision/" + suffix)
+            url = lambda suffix: proxy.make_url(prefix + suffix)
             async with client.get(url("capabilities")) as r:
                 assert (await r.json())["max_frames"] == 32 and not manager.calls
             packet = b"[2,3]\nabcde"
-            async with client.post(url("frames"), data=b"[5]\nx") as r:
+            async with client.post(url(upload), data=b"[5]\nx") as r:
                 assert r.status == 400 and not manager.frames.used
-            async with client.post(url("frames"), data=packet) as r:
+            async with client.post(url(upload), data=packet) as r:
                 lease = (await r.json())["lease"]
-            for _ in range(2):
-                async with client.post(url("clip/batch"), json={"lease": lease}) as r:
+            # All three URL generations must share the same lease.
+            for path in ("/v1/images/clip/embed/batch", "/v1/clip/embed/batch", "/v1/vision/clip/batch"):
+                async with client.post(proxy.make_url(path), json={"lease": lease}) as r:
                     assert await r.read() == b"{}\n" + packet
             async with client.post(
                 url("release"), headers={"X-Frame-Lease": lease}
             ) as r:
                 assert r.status == 200 and not manager.frames.used
-            async with client.post(url("clip/batch"), json={"lease": lease}) as r:
+            async with client.post(proxy.make_url("/v1/images/clip/embed/batch"), json={"lease": lease}) as r:
                 assert r.status == 410 and not manager.scheduler.buffered
 
     asyncio.run(scenario())
@@ -102,8 +106,8 @@ def test_queue_and_cold_start(manager):
             return web.Response(body=received[-1])
 
         app = web.Application()
-        path = "/v1/vision/clip"
-        app.router.add_post(path, handler)
+        path = "/v1/images/clip/embed"
+        app.router.add_post("/infer", handler)
         async with (
             TestServer(app) as worker,
             TestServer(m.app()) as proxy,
@@ -271,7 +275,7 @@ def test_disconnect_during_start(manager, monkeypatch):
     asyncio.run(asyncio.wait_for(scenario(), 3))
 
 
-def test_whisper_reclaims_idle_vision(manager, monkeypatch):
+def test_whisper_reclaims_idle_python_worker(manager, monkeypatch):
     async def scenario():
         m = manager
         await m.scheduler.ready("face")
@@ -290,7 +294,8 @@ def test_whisper_reclaims_idle_vision(manager, monkeypatch):
     asyncio.run(asyncio.wait_for(scenario(), 4))
 
 
-def test_whisper_discovery_admission_and_batch_recycle(manager):
+@pytest.mark.parametrize("batch_path", ["/transcribe_batch", "/v1/transcription/batch"])
+def test_whisper_discovery_admission_and_batch_recycle(manager, batch_path):
     async def scenario():
         async def batch(request):
             assert "X-Aimgr-Client" not in request.headers
@@ -311,9 +316,10 @@ def test_whisper_discovery_admission_and_batch_recycle(manager):
                 caps = await r.json()
                 assert caps["model"] == "large-v3" and caps["managed"]
                 assert "/transcribe_batch" in caps["endpoints"]
+                assert "/v1/transcription/batch" in caps["endpoints"]
                 assert "loaded" not in caps
             assert not manager.calls
-            url = proxy.make_url("/transcribe_batch")
+            url = proxy.make_url(batch_path)
             async with client.post(
                 url, json={"fake": True}, headers={"X-Aimgr-Client": "tgbackman"}
             ) as r:
@@ -506,7 +512,7 @@ def test_declined_handoff_and_late_replacement(manager, monkeypatch):
     asyncio.run(scenario())
 
 
-def test_vision_queue_yields_across_pi_readiness_then_continues(manager):
+def test_worker_queue_yields_across_pi_readiness_then_continues(manager):
     async def scenario():
         s = manager.scheduler
         manager.running["clip"] = "pinned"
@@ -543,6 +549,95 @@ def test_restore_intent_survives_manager_restart(manager, tmp_path):
     assert next_manager.scheduler.status("clip")["effective_budget_mib"] == 2700
     next_manager.scheduler.switch.remember(None)
     assert not original.switch.path.exists()
+
+
+def test_workload_routes_and_aliases(manager):
+    from api_routes import ALIASES, WORKLOADS, routes
+
+    pairs = set(routes(manager.workers))
+    public = {(method, path) for method, path in pairs if path not in ALIASES}
+    assert len(public) == 36
+    assert all(path.startswith("/v1/") and "vision" not in path for _, path in public)
+    assert len(ALIASES) == 42
+    assert len(pairs) == len(list(routes(manager.workers)))
+    assert {path.split("/")[2] for _, path in public} == {
+        "manager", "chat", "images", "text", "transcription"
+    }
+    renamed = {
+        "/v1/health": "/v1/chat/health",
+        "/v1/models": "/v1/chat/models",
+        "/v1/completions": "/v1/chat/text-completions",
+        "/v1/chat/completions/cache-preview": "/v1/chat/cache/preview",
+        "/v1/chat/completions/prefetch-snapshot": "/v1/chat/cache/prefetch-snapshot",
+        "/v1/chat/check-cache-reuse": "/v1/chat/cache/check-reuse",
+        "/v1/chat/completions/warm-tool-grammar": "/v1/chat/warm-tool-grammar",
+        "/v1/telemetry": "/v1/manager/telemetry",
+        "/v1/telemetry/stream": "/v1/manager/telemetry/stream",
+    }
+    for op in ("capabilities", "upload", "release"):
+        renamed["/v1/frames/" + op] = "/v1/images/" + op
+    for op in ("clip/embed", "face/detect", "ocr/detect", "ocr/recognize"):
+        for suffix in ("", "/batch"):
+            renamed["/v1/" + op + suffix] = "/v1/images/" + op + suffix
+    assert renamed.items() <= ALIASES.items()
+    for alias, target in ALIASES.items():
+        assert {m for m, p in pairs if p == alias} == {m for m, p in public if p == target}
+
+    async def exercise():
+        async def echo(req):
+            return web.json_response({
+                "method": req.method, "path": req.path, "query": list(req.query.items()),
+                "data": (await req.read()).decode(),
+            })
+
+        app = web.Application()
+        app.router.add_route("*", "/{rest:.*}", echo)
+        async with (
+            TestServer(app) as worker,
+            TestServer(manager.app()) as proxy,
+            aiohttp.ClientSession() as client,
+        ):
+            for spec in manager.workers.values():
+                spec["port"] = worker.port
+            async with client.get(proxy.make_url("/v1/images/capabilities")) as reply:
+                assert set((await reply.json())["models"]) == set(WORKLOADS.values())
+                assert not manager.calls
+            async with client.post(proxy.make_url("/v1/images/upload"), data=b"[1]\nx") as reply:
+                lease = (await reply.json())["lease"]
+            for old, path in ALIASES.items():
+                if path.startswith("/v1/manager/") or (path.startswith("/v1/images/") and path not in WORKLOADS):
+                    continue
+                method = "GET" if ("GET", path) in public else "POST"
+                frame_batch = path in WORKLOADS and path.endswith("/batch")
+                data = b"abc" if method == "POST" else None
+                if path == "/v1/chat/text-completions" or old.startswith("/v1/chat/completions/"):
+                    data = json.dumps({"model": manager.workers[manager.fleet]["model"]}).encode()
+                if frame_batch:
+                    data = ('{"lease":"' + lease + '"}').encode()
+                for url in (path, old):
+                    query = "?embeddings=1&k=a%20b&k=c"
+                    async with client.request(method, proxy.make_url(url + query), data=data) as reply:
+                        assert reply.status == 200, (url, await reply.text())
+                        report = await reply.json()
+                    expected = {
+                        "/v1/health": "/health",
+                        "/v1/chat/check-cache-reuse": "/qwen/check-cache-reuse",
+                    }.get(old, old)
+                    if path in WORKLOADS:
+                        expected = "/infer/batch" if frame_batch else "/infer"
+                        assert manager.metrics[WORKLOADS[path]]["requests"] > 0
+                    assert report == {
+                        "method": method, "path": expected,
+                        "query": [["embeddings", "1"], ["k", "a b"], ["k", "c"]],
+                        "data": "{}\n[1]\nx" if frame_batch else (data or b"").decode(),
+                    }
+            async with client.post(proxy.make_url("/v1/images/release"),
+                                   headers={"X-Frame-Lease": lease}) as reply:
+                assert reply.status == 200 and manager.frames.used == 0
+            async with client.post(proxy.make_url("/v1/text/embed/batch")) as reply:
+                assert reply.status == 404
+
+    asyncio.run(asyncio.wait_for(exercise(), 12))
 
 
 def test_unhealthy_worker_only_recycles_own_idle_invocation(manager,monkeypatch):

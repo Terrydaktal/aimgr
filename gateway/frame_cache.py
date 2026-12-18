@@ -8,7 +8,6 @@ import time
 
 from aiohttp import web
 
-PREFIX = "/v1/vision/"
 MAX_PACKET = 16 * 1024**2 - 65536
 MAX_FRAMES = 32
 
@@ -17,6 +16,8 @@ class FrameCache:
     def __init__(self, capacity=128 * 1024**2, ttl=300):
         self.capacity, self.ttl = capacity, ttl
         self.entries = {}
+        self.decoded = {}
+        self.decoder = asyncio.Lock()
         self.used = self.incoming = 0
         self.uploaded = self.hits = self.expired = 0
 
@@ -24,6 +25,7 @@ class FrameCache:
         entry = self.entries.pop(token, None)
         if entry:
             self.used -= len(entry[1])
+            self.used -= len(self.decoded.pop(token, b""))
 
     def expire(self):
         for token, (deadline, _) in list(self.entries.items()):
@@ -40,9 +42,8 @@ class FrameCache:
             "expired": self.expired,
         }
 
-    async def handle(self, request, workers):
+    async def handle(self, request, workers, action):
         self.expire()
-        action = request.path.removeprefix(PREFIX)
         if action == "capabilities":
             return web.json_response(
                 {
@@ -53,7 +54,7 @@ class FrameCache:
                     "models": {
                         n: w["model"]
                         for n, w in workers.items()
-                        if w["kind"] == "vision"
+                        if w["adapter"] == "python"
                     },
                     "profiles": ["interactive", "bulk"],
                     "preprocessing": "siglip2-384-squash-v1",
@@ -120,3 +121,47 @@ class FrameCache:
         self.entries[token] = (time.monotonic() + self.ttl, packet)
         self.hits += 1
         return options + b"\n" + packet
+
+    async def pixels(self, token, body):
+        """Reuse EXIF-corrected RGB only within a live lease. Old workers get encoded data."""
+        if token not in self.entries:
+            return body
+        options, packet = body.split(b"\n", 1)
+        async with self.decoder:
+            if token in self.decoded:
+                return options + b"\n" + self.decoded[token]
+            if token not in self.entries:
+                return body
+            rgb = await asyncio.to_thread(rgb_packet, packet)
+            if rgb and token in self.entries and self.used + len(rgb) <= self.capacity:
+                self.decoded[token] = rgb
+                self.used += len(rgb)
+                return options + b"\n" + rgb
+            return body
+
+
+def rgb_packet(packet):
+    import io
+    import struct
+    from PIL import Image, ImageOps
+
+    header, raw = packet.split(b"\n", 1)
+    parts = []
+    start = used = 0
+    for length in json.loads(header):
+        part = raw[start : start + length]
+        start += length
+        try:
+            with Image.open(io.BytesIO(part), formats=["PNG", "JPEG", "WEBP"]) as image:
+                if image.width * image.height > 16000000:
+                    return None
+                if used + image.width * image.height * 3 + 12 > MAX_PACKET:
+                    return None
+                image = ImageOps.exif_transpose(image).convert("RGB")
+                part = b"RGB1" + struct.pack(">II", *image.size) + image.tobytes()
+        except (OSError, ValueError, Image.DecompressionBombError):
+            return None
+        parts.append(part)
+        used += len(part)
+    result = json.dumps(list(map(len, parts))).encode() + b"\n" + b"".join(parts)
+    return result if len(result) <= MAX_PACKET else None

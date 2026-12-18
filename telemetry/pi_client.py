@@ -146,7 +146,7 @@ def follow(directory, alive, write, *, tunnel_factory):
         conn = http.client.HTTPConnection("127.0.0.1", 18000, timeout=5)
         try:
             tunnel = tunnel_factory(tunnel_path())
-            conn.request("GET", "/v1/telemetry/stream")
+            conn.request("GET", "/v1/manager/telemetry/stream")
             with conn.getresponse() as response:
                 if (
                     response.status != 200

@@ -109,7 +109,7 @@ def test_retry_after_tunnel_replacement(feed, monkeypatch, tmp_path):
     write = Mock()
     feed.follow(tmp_path, Mock(side_effect=[True, True, False]), write, tunnel_factory=lambda _: tunnel)
     assert conn.close.call_count == 2
-    conn.request.assert_called_with("GET", "/v1/telemetry/stream")
+    conn.request.assert_called_with("GET", "/v1/manager/telemetry/stream")
     assert [args[0] for args, _ in write.call_args_list] == [
         "aimgr-feed",
         "sample.json",

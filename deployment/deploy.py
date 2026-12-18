@@ -122,7 +122,7 @@ def bundle():
     for name in (
         "gateway.py",
         "api_routes.py",
-        "vision_cache.py",
+        "frame_cache.py",
         "inspect_host.py",
         "lifecycle.py",
         "host_control.py",
@@ -160,7 +160,7 @@ def bundle():
             "control.py": "gateway",
             "gateway.py": "gateway",
             "api_routes.py": "gateway",
-            "vision_cache.py": "gateway",
+            "frame_cache.py": "gateway",
             "inspect_host.py": "diagnostics",
             "rollback.py": "deployment",
             "host_control.py": "workers",

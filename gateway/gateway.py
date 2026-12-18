@@ -18,25 +18,28 @@ from scheduler import Deferred, Scheduler, gpu_stats
 from telemetry.operations import Operations, current_job
 from telemetry.hub import Hub
 from telemetry.requests import counters, finish
-from vision_cache import PREFIX, FrameCache
+from frame_cache import FrameCache
+from api_routes import (
+    AUDIO,
+    AUDIO_CAPABILITIES,
+    CHAT,
+    FRAME_ACTIONS,
+    LEGACY,
+    NATIVE,
+    RESUME,
+    CHAT_HEALTH,
+    CHAT_MODELS,
+    MANAGER_HEALTH,
+    STREAM,
+    TELEMETRY,
+    WORKERS,
+    WORKLOADS,
+    canonical,
+    routes,
+    upstream as worker_path,
+)
 
 HERE = Path(__file__).resolve().parent
-CHAT = {"/v1/chat/completions", "/v1/completions"}
-LEGACY = {
-    "/tokenize",
-    "/qwen/prepare-compaction",
-    "/qwen/check-cache-reuse",
-    "/qwen-radiance/priority",
-}
-NATIVE = {
-    "/v1/chat/completions/" + op
-    for op in ("cache-preview", "prefetch-snapshot", "warm-tool-grammar")
-}
-AUDIO = {"/transcribe_raw", "/transcribe_segments", "/transcribe_batch"}
-AUDIO_CAPABILITIES = "/v1/transcription/capabilities"
-READ = {"/stats", "/sessions", "/health", "/v1/models"}
-SCHEDULING = "/v1/chat/scheduling"
-RESUME = "/v1/chat/resume"
 ACTIONS = {
     "start",
     "stop",
@@ -116,6 +119,7 @@ class Manager:
         self.started = time.monotonic()
         self.scheduler = Scheduler(self)
         self.frames = FrameCache()
+        self.identities = {}
         self.operations = Operations(
             config.get("retention", {}).get("history_days", 30)
         )
@@ -124,11 +128,11 @@ class Manager:
         return f"http://127.0.0.1:{self.workers[name]['port']}"
 
     async def select(self, request, body):
-        path = request.path
+        path = canonical(request.path)
         if path in AUDIO:
             return self.cfg["audio"]
-        if path.startswith("/v1/vision/"):
-            return path.removesuffix("/batch").split("/")[-1]
+        if path in WORKLOADS:
+            return WORKLOADS[path]
         if path in LEGACY:
             return self.legacy
         model = request.query.get("model")
@@ -152,7 +156,7 @@ class Manager:
                 return self.fleet
         if model is not None or path in CHAT:
             return self.models.get(model) if isinstance(model, str) else None
-        if path in ("/health", "/v1/models"):
+        if path in (CHAT_HEALTH, CHAT_MODELS):
             # Pi verifies exactly one advertised worker and its context window.
             try:
                 async with asyncio.timeout(1):
@@ -176,13 +180,10 @@ class Manager:
             or request.raw_path.split("?")[0] != request.path
         ):
             return error("Unsupported encoding", 400)
-        if request.path in (
-            PREFIX + "capabilities",
-            PREFIX + "frames",
-            PREFIX + "release",
-        ):
-            return await self.frames.handle(request, self.workers)
-        if request.path == RESUME:
+        path = canonical(request.path)
+        if path in FRAME_ACTIONS:
+            return await self.frames.handle(request, self.workers, FRAME_ACTIONS[path])
+        if path == RESUME:
             name = self.models.get(request.query.get("model"))
             if not name or request.can_read_body:
                 return error("Expected a configured model and no body", 400)
@@ -196,7 +197,7 @@ class Manager:
                     return web.Response(status=204)
             except TimeoutError:
                 return error("Chat timed out waiting for a safe GPU handover")
-        if request.path == AUDIO_CAPABILITIES:
+        if path == AUDIO_CAPABILITIES:
             # Discovery must neither probe the default chat model nor claim the GPU.
             worker = self.workers.get(self.cfg.get("audio"))
             if not worker or worker["adapter"] != "whisper":
@@ -205,24 +206,54 @@ class Manager:
                 {
                     "ok": True,
                     "managed": True,
+                    "audio_packet": "ASR1",
                     "backend": "faster-whisper",
                     "model": worker["model"],
-                    "endpoints": sorted(AUDIO),
+                    "endpoints": sorted(AUDIO) + sorted(AUDIO.values()),
                 },
                 headers={"Cache-Control": "no-store"},
             )
-        if request.path == "/v1/telemetry":
+        if path == MANAGER_HEALTH:
+            # Liveness must work even if all workers are stopped or unresponsive.
+            return web.json_response(
+                {
+                    "ok": True,
+                    "api": 1,
+                    "build": HERE.name,
+                    "uptime_seconds": int(time.monotonic() - self.started),
+                },
+                headers={"Cache-Control": "no-store"},
+            )
+        if path == WORKERS:
+            status = await self.telemetry.worker_status()
+            # Expose only public model identifiers and the filtered status fields.
+            # The legacy archive process can appear without a registry entry.
+            rows = {
+                name: {
+                    "model": self.workers[name]["model"],
+                    "kind": self.workers[name]["kind"],
+                    "device": self.workers[name]["device"],
+                    **row,
+                }
+                if name in self.workers
+                else row
+                for name, row in status.items()
+            }
+            return web.json_response(
+                {"workers": rows}, headers={"Cache-Control": "no-store"}
+            )
+        if path == TELEMETRY:
             snapshot = await self.telemetry.snapshot(self.workers)
-            snapshot["vision_cache"] = self.frames.stats()
+            snapshot["frame_cache"] = self.frames.stats()
             if request.query.get("detail") == "workers":
                 snapshot["worker_status"] = await self.telemetry.worker_status()
             return web.json_response(
                 snapshot,
                 headers={"Cache-Control": "no-store"},
             )
-        if request.path == "/v1/telemetry/stream":
+        if path == STREAM:
             return await self.telemetry.stream(request)
-        background = request.path in AUDIO or request.path.startswith("/v1/vision/")
+        background = path in AUDIO or path in WORKLOADS
         body = (
             await request.read()
             if request.method == "POST" and not background
@@ -231,7 +262,24 @@ class Manager:
         name = await self.select(request, body)
         if name is None or name not in self.workers:
             return error("Unknown or missing model", 400)
-        if request.path in CHAT:
+        if path in CHAT or background:
+            label = request.headers.get(
+                "X-Aimgr-Client",
+                request.get("aimgr_app", "other")
+                if hasattr(request, "get")
+                else "other",
+            )
+            with self.operations.track(name, label) as job:
+                response = await self.dispatch(request, path, name, body)
+                job.setdefault(
+                    "outcome",
+                    "success" if response.status < 400 else f"http_{response.status}",
+                )
+                return response
+        return await self.dispatch(request, path, name, body)
+
+    async def dispatch(self, request, path, name, body):
+        if path in CHAT:
             if name in self.draining:
                 return error(f"{name} is draining")
             try:
@@ -257,7 +305,7 @@ class Manager:
                     # Still holding this worker's lane. Only recycle our automatic
                     # lease, never a manually loaded or replacement invocation.
                     if (
-                        request.path == "/transcribe_batch"
+                        path == "/v1/transcription/batch"
                         and response.headers.get("X-Aimgr-Recycle") == "1"
                     ):
                         await self.scheduler.background(
@@ -266,11 +314,15 @@ class Manager:
                         )
                     return response
             except Deferred as exc:
+                if "timed out" in str(exc):
+                    current_job.get()["outcome"] = "queue_timeout"
                 event(name, "admission", code=exc.status)
                 return error(str(exc), exc.status)
         return await self.forward(request, name, body)
 
     async def forward(self, request, name, body):
+        job = current_job.get() or {}
+        job.update(phase="inference", ready=time.monotonic())
         writing = body is not None
         stats = self.metrics[name]
         if writing:
@@ -282,9 +334,11 @@ class Manager:
         code = 503
         first = None
         try:
-            url = self.url(name) + request.raw_path
+            path = canonical(request.path)
+            _, separator, query = request.raw_path.partition("?")
+            url = self.url(name) + worker_path(path) + separator + query
             outgoing = headers(request.headers)
-            if request.path.startswith(PREFIX) and request.path.endswith("/batch"):
+            if path in WORKLOADS and path.endswith("/batch"):
                 outgoing = [
                     (k, v)
                     for k, v in outgoing
@@ -299,13 +353,34 @@ class Manager:
                 allow_redirects=False,
             ) as upstream:
                 code = upstream.status
-                if request.path.startswith(PREFIX) and code == 200:
-                    for k in ("frames", "inference_ms", "oom_reductions"):
-                        value = upstream.headers.get("X-Vision-" + k.replace("_", "-"))
+                if path in WORKLOADS and code == 200:
+                    for k in (
+                        "frames",
+                        "inference_ms",
+                        "oom_reductions",
+                        "decode_ms",
+                        "cache_hits",
+                        "width",
+                    ):
+                        value = upstream.headers.get("X-Worker-" + k.replace("_", "-"))
                         if value is not None and value.isdigit() and len(value) < 12:
                             stats["last_" + k] = int(value)
+                            if k in ("decode_ms", "inference_ms", "cache_hits"):
+                                row = self.scheduler.usage.rows.get(
+                                    (name, job.get("application", "other"))
+                                )
+                                if row is not None:
+                                    metric = "worker_" + k
+                                    row[metric] = row.get(metric, 0) + int(value)
                             if k == "frames":
+                                job["frames"] = int(value)
                                 stats["frames"] = stats.get("frames", 0) + int(value)
+                if upstream.headers.get("X-Worker-Oom") == "1":
+                    self.operations.record(name, job.get("application", "other"), "oom")
+                    if upstream.status == 200:
+                        self.operations.record(
+                            name, job.get("application", "other"), "batch_retry"
+                        )
                 if upstream.status >= 400 and writing:
                     stats["errors"] += 1
                 response = web.StreamResponse(
@@ -321,11 +396,16 @@ class Manager:
                 await response.write_eof()
                 return response
         except (asyncio.CancelledError, ConnectionResetError):
+            job["outcome"] = "cancelled"
             if writing:
                 code = 499
                 stats["cancelled"] += 1
             raise
-        except (aiohttp.ClientError, TimeoutError):
+        except (aiohttp.ClientError, TimeoutError) as exc:
+            job["outcome"] = (
+                "timeout" if isinstance(exc, TimeoutError) else "disconnected"
+            )
+            code = 503
             if writing:
                 stats["errors"] += 1
             if response and response.prepared:
@@ -366,7 +446,7 @@ class Manager:
 
     async def exclusive_owner(self, target):
         # Check auxiliary GPU leases before disturbing a resident chat.
-        # A pinned vision worker can prevent exclusive use even after Qwen stops.
+        # A pinned Python worker can prevent exclusive use even after Qwen stops.
         for n, w in sorted(
             self.workers.items(), key=lambda item: item[1]["kind"] == "chat"
         ):
@@ -379,7 +459,26 @@ class Manager:
 
     async def inspect(self, name):
         worker = self.workers[name]
-        result = {**worker, "active": self.metrics[name]["active"]}
+        if worker["adapter"] == "python" and self.identities:
+            from inspect_host import identity
+            from worker_layout import directories
+
+            service, _ = directories(self.cfg["drive"], name)
+            if (
+                self.identities.get(name, {}).get("build")
+                != (service / "current").resolve().name
+            ):
+                try:
+                    self.identities[name] = await asyncio.to_thread(
+                        identity, self.cfg, name
+                    )
+                except (OSError, ValueError, RuntimeError, KeyError, StopIteration):
+                    self.identities.pop(name, None)
+        result = {
+            **worker,
+            **self.identities.get(name, {}),
+            "active": self.metrics[name]["active"],
+        }
         try:
             async with asyncio.timeout(3):
                 unit_info = await self.unit_info(worker["unit"])
@@ -465,7 +564,7 @@ class Manager:
             or self.workers.get(name, {}).get("adapter") != "python"
         ):
             raise ValueError(
-                "--device requires a vision start or load and auto, gpu or cpu"
+                "--device requires a worker start or load and auto, gpu or cpu"
             )
         if action == "current":
             return await execute(req)
@@ -481,6 +580,14 @@ class Manager:
                     "report": {"workers": rows, "gpu": gpu_stats(self.cfg)},
                 }
             return {"code": 0, "report": rows}
+        if action == "jobs":
+            return {"code": 0, "report": self.operations.live(names)}
+        if action == "history":
+            await self.operations.flush(self.scheduler.usage.report(self.workers))
+            return {
+                "code": 0,
+                "report": await asyncio.to_thread(self.operations.summary, names),
+            }
         if action == "telemetry":
             return {"code": 0, "report": await self.telemetry.snapshot(names)}
         if action == "usage":
@@ -502,6 +609,8 @@ class Manager:
                     "usage": self.scheduler.usage.report(names),
                     "uptime_seconds": int(time.monotonic() - self.started),
                     "transition": dict(self.transition),
+                    "frame_cache": self.frames.stats(),
+                    "jobs": len(self.operations.jobs),
                     "draining": sorted(self.draining),
                     "workers": {n: self.metrics[n] for n in names},
                 },
@@ -594,12 +703,16 @@ class Manager:
                 raise ValueError("Whisper is busy or unreachable")
             start = time.monotonic()
             result = await execute(req)
+            if result["code"] == 75 and (result.get("report") or {}).get("reason"):
+                self.scheduler.reason[name] = result["report"]["reason"]
             if (
                 promotion
                 and result["code"] == 0
                 and result["report"]["device"] == "gpu"
             ):
                 result = await self.check_promotion(name, result)
+            if result["code"]:
+                self.operations.record(name, "manager", action + "_failed")
             report = result.get("report")
             event(
                 name,
@@ -679,6 +792,7 @@ class Manager:
             finally:
                 stop.set()
                 await reaper
+                await self.operations.flush(self.scheduler.usage.report(self.workers))
                 if self.scheduler.tasks:
                     await asyncio.gather(*self.scheduler.tasks, return_exceptions=True)
 
@@ -687,38 +801,8 @@ class Manager:
         app.cleanup_ctx.append(self.resources)
         app.cleanup_ctx.append(self.telemetry.lifecycle)
         app.on_shutdown.append(self.telemetry.shutdown)
-        for path in READ | {
-            AUDIO_CAPABILITIES,
-            "/v1/telemetry",
-            "/v1/telemetry/stream",
-        }:
-            app.router.add_get(path, self.proxy, allow_head=False)
-        # Both capability checks and lease updates select the model by query string.
-        app.router.add_get(SCHEDULING, self.proxy, allow_head=False)
-        app.router.add_post(SCHEDULING, self.proxy)
-        app.router.add_post(RESUME, self.proxy)
-        app.router.add_get(PREFIX + "capabilities", self.proxy, allow_head=False)
-        for route in (
-            "frames",
-            "release",
-            "clip/batch",
-            "ocr/batch",
-            "face/batch",
-            "paddle/batch",
-        ):
-            app.router.add_post(PREFIX + route, self.proxy)
-        for path in (
-            CHAT
-            | LEGACY
-            | NATIVE
-            | AUDIO
-            | {
-                f"/v1/vision/{n}"
-                for n, w in self.workers.items()
-                if w["adapter"] == "python"
-            }
-        ):
-            app.router.add_post(path, self.proxy)
+        for method, path in routes(self.workers):
+            app.router.add_route(method, path, self.proxy)
         return app
 
     async def socket(self, app):
@@ -734,6 +818,14 @@ if __name__ == "__main__":
     os.umask(0o077)
     manager = Manager(json.loads(CONFIG.read_text()))
     open_log(Path.home() / ".local/state/aimgr/logs", manager.cfg["retention"])
+    from inspect_host import identity
+
+    for name in manager.workers:
+        try:
+            manager.identities[name] = identity(manager.cfg, name)
+        except (OSError, ValueError, RuntimeError, KeyError, StopIteration) as exc:
+            print(f"Unable to identify {name}: {exc}", file=sys.stderr)
+    manager.operations.path = Path.home() / ".local/state/aimgr/statistics.sqlite"
     manager.scheduler.restore(control_path().parent.parent / "aimgr-leases.json")
     app = manager.app()
     app.cleanup_ctx.append(manager.socket)

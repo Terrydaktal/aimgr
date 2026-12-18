@@ -65,7 +65,8 @@ def test_stream_is_loopback_only_and_single_producer(monkeypatch):
                     url, headers={"Origin": "http://example.org"}
                 ) as resp:
                     assert resp.status == 403
-                async with client.get(url) as a, client.get(url) as b:
+                stream = server.make_url("/v1/manager/telemetry/stream")
+                async with client.get(stream) as a, client.get(url) as b:
                     for response in (a, b):
                         event = json.loads(
                             await asyncio.wait_for(response.content.readline(), 1)
@@ -75,7 +76,7 @@ def test_stream_is_loopback_only_and_single_producer(monkeypatch):
                             and event["hardware"]["fan_percent"] == 33
                         )
                     assert started == 1
-                    async with client.get(server.make_url("/v1/telemetry")) as response:
+                    async with client.get(server.make_url("/v1/manager/telemetry")) as response:
                         info = await response.json()
                         assert "private" not in json.dumps(info)
                         assert info["inference"] == {
@@ -96,6 +97,19 @@ def test_stream_is_loopback_only_and_single_producer(monkeypatch):
 
                     monkeypatch.setattr(mgr, "inspect", inspect)
                     monkeypatch.setattr(mgr, "unit_info", unit_info)
+                    health = server.make_url("/v1/manager/health")
+                    async with client.get(health) as response:
+                        health_info = await response.json()
+                        assert health_info["ok"] and health_info["uptime_seconds"] >= 0
+                        assert response.headers["Cache-Control"] == "no-store"
+                        assert mgr.telemetry.worker_probe is None
+                    async with client.get(server.make_url("/v1/manager/workers")) as response:
+                        assert response.headers["Cache-Control"] == "no-store"
+                        inventory = await response.json()
+                        assert inventory == {"workers": {
+                            "a": dict(model="a", kind="chat", device="gpu", state="ready"),
+                            "b": dict(model="b", kind="chat", device="gpu", state="unreachable"),
+                        }}
                     detail = server.make_url("/v1/telemetry?detail=workers")
                     async with client.get(detail) as response:
                         info = await response.json()

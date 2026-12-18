@@ -56,7 +56,7 @@ class Hub:
             return_exceptions=True,
         )
         # Never expose unit names, paths, model arguments or diagnostic text.
-        fields = ("kind", "device", "state", "worker_state", "in_flight", "waiting")
+        fields = ("kind", "device", "state", "worker_state", "in_flight", "waiting", "build","engine_version","config_fingerprint","model_revision","loading_ms")
         rows = {
             name: {key: info[key] for key in fields if key in info}
             if isinstance(info, dict) else {"state": "unreachable"}

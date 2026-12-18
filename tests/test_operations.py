@@ -1,10 +1,18 @@
 """Exercise the operational commands without contacting the live host."""
 
 import asyncio
+import io
+import json
 import time
 from pathlib import Path
+
 import pytest
 from adaptive import Adaptive, shape
+from frame_cache import FrameCache
+from PIL import Image
+
+import registry
+from api.compatibility import contracts, verify
 from deployment.rollback import Snapshot
 from telemetry.operations import Operations
 from telemetry.usage import Usage
@@ -74,6 +82,28 @@ def test_admission_profiles_cooldown_and_recovery(monkeypatch):
     assert shape({"size": True, "side": -1, "precision": "secret"}) == "4x2048-fp32"
 
 
+def test_exif_packet_lease_reuse():
+    async def scenario():
+        raw = io.BytesIO()
+        im = Image.new("RGB", (12, 20))
+        tag = im.getexif()
+        tag[274] = 6
+        im.save(raw, "JPEG", exif=tag)
+        packet = json.dumps([len(raw.getvalue())]).encode() + b"\n" + raw.getvalue()
+        cache = FrameCache()
+        cache.used = len(packet)
+        cache.entries["key"] = (time.monotonic() + 60, packet)
+        body = cache.resolve(b'{"lease":"key"}')
+        first = await cache.pixels("key", body)
+        assert b"RGB1" + (20).to_bytes(4) + (12).to_bytes(4) in first
+        accounted = cache.used
+        assert await cache.pixels("key", body) == first and cache.used == accounted
+        cache.drop("key")
+        assert not cache.decoded and cache.used == 0
+
+    asyncio.run(scenario())
+
+
 def test_restore_files_and_links(tmp_path):
     values = tmp_path / "config", tmp_path / "current", tmp_path / "new"
     values[0].write_bytes(b"original")
@@ -86,6 +116,39 @@ def test_restore_files_and_links(tmp_path):
     assert values[0].read_bytes() == b"original"
     assert values[1].readlink() == Path("original")
     assert not values[2].exists()
+
+
+def test_client_compatibility():
+    workers = registry.generate()["workers"]
+    verify(workers)
+    assert {client for client, _, _ in contracts()} == {
+        "iris",
+        "pi",
+        "tgbackman",
+        "diarise",
+    }
+    del workers["paddle"]
+    with pytest.raises(ValueError, match="iris"):
+        verify(workers)
+
+
+def test_installed_client_sources():
+    home = Path.home()
+    clients = {
+        "iris": home / "Dev/iris/tools/media_indexer/coherence_client.py",
+        "pi": home / "repos/pi-client/integrations/pi/qwen-radiance-priority.mjs",
+        "diarise": home / "Dev/speech/diarise/server_client.py",
+        "tgbackman": home / "Dev/tgbackman/src/tgbackman/voice_batch.py",
+    }
+    import re
+
+    from api.routes import routes
+
+    allowed = {p for _, p in routes(registry.generate()["workers"])}
+    for path in clients.values():
+        if path.exists():
+            urls = set(re.findall(r"/v1/[a-z-]+(?:/[a-z-]+)+", path.read_text()))
+            assert urls and not urls - allowed
 
 
 def test_history_preserves_engine_rates(tmp_path):
