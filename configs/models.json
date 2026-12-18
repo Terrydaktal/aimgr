@@ -22,6 +22,9 @@
   },
   "scheduler": {
     "queue_seconds": 120,
+    "native_park": true,
+    "park_min_available_mib": 14336,
+    "park_pressure_mib": 8192,
     "chat_idle_seconds": 30,
     "max_pending": 8,
     "buffer_mib": 128,

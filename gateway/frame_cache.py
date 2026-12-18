@@ -126,7 +126,8 @@ class FrameCache:
         """Reuse EXIF-corrected RGB only within a live lease. Old workers get encoded data."""
         if token not in self.entries:
             return body
-        options, packet = body.split(b"\n", 1)
+        options = body[: body.index(b"\n")]
+        packet = self.entries[token][1]
         async with self.decoder:
             if token in self.decoded:
                 return options + b"\n" + self.decoded[token]
@@ -145,7 +146,8 @@ def rgb_packet(packet):
     import struct
     from PIL import Image, ImageOps
 
-    header, raw = packet.split(b"\n", 1)
+    end = packet.index(b"\n")
+    header, raw = packet[:end], memoryview(packet)[end + 1 :]
     parts = []
     start = used = 0
     for length in json.loads(header):

@@ -14,6 +14,75 @@ import residency
 from telemetry.startup import parse, warm
 
 
+def test_persist_only_costs_for_matching_workers(tmp_path):
+    def scheduler():
+        return gateway.Manager(registry.generate()).scheduler
+
+    a = scheduler()
+    path = tmp_path / "residency.json"
+    a.residency.bind(path)
+    a.manager.startup.last["clip"] = {"api_ready_at_ms": 400}
+    a.placement.observe("clip", "gpu", 10, 200, 300)
+    a.residency.record("clip", "stop", 700, {})
+    a.placement.caps["clip", "square"] = 4
+    a.placement.learn_next("private-client", "clip")
+    asyncio.run(a.residency.save(force=True))
+    assert "private-client" not in path.read_text()
+    b = scheduler()
+    b.residency.bind(path)
+    assert b.manager.startup.last["clip"]["api_ready_at_ms"] == 400
+    assert list(b.placement.samples["clip", "gpu", "unit"]) == [20]
+    assert list(b.residency.unload["clip"]) == [700]
+    assert b.placement.caps["clip", "square"] == 4
+    c = scheduler()
+    c.manager.workers["clip"]["model"] = "replaced"
+    c.residency.bind(path)
+    assert not c.manager.startup.last
+    assert not c.placement.samples["clip", "gpu", "unit"]
+    assert ("clip", "square") not in c.placement.caps
+    path.write_text("[]")
+    scheduler().residency.bind(path)
+
+
+def test_cpu_retention_and_promotion_signals(monkeypatch):
+    s = gateway.Manager(registry.generate()).scheduler
+    r = s.residency
+    s.leases["clip"] = dict(id="a", device="cpu")
+    monkeypatch.setattr(residency, "available_mib", lambda: 16000)
+    assert r.retention("clip", 120) == 480
+    monkeypatch.setattr(residency, "available_mib", lambda: 5000)
+    assert r.retention("clip", 120) == 15
+    r.observe("clip", "cpu", 1, False)
+    assert not r.should_promote("clip")
+    r.observe("clip", "cpu", 60, True)
+    assert r.should_promote("clip")
+    r.blocked["clip"] = "a"
+    r.observe("clip", "cpu", 60, True)
+    r.opportunities()
+    assert not r.should_promote("clip")
+    r.capacity(0)
+    assert not r.should_promote("clip")
+    r.capacity(32768)
+    assert r.should_promote("clip")
+
+
+def test_victims_must_repay_cost_and_be_idle():
+    s = gateway.Manager(registry.generate()).scheduler
+    r = s.residency
+    s.leases["clip"] = dict(id="a", device="gpu")
+    s.last["clip"] = time.monotonic() - 60
+    s.usage.vram["clip"] = 6000 * residency.MIB
+    r.capacity(s.manager.cfg["gpu"]["headroom_mib"])
+    for _ in range(3):
+        s.placement.observe("face", "cpu", 1, 100, 100)
+        s.placement.observe("face", "gpu", 1, 10, 200)
+        s.placement.observe("clip", "gpu", 1, 10, 2000)
+    assert not r.victims("face", 1)
+    assert r.victims("face", 128) == ["clip"]
+    s.manager.metrics["clip"]["active"] = 1
+    assert not r.victims("face", 128)
+
+
 def test_park_receipt_is_bound_to_invocation_and_audio(tmp_path, monkeypatch):
     monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path))
     cfg = registry.generate()
@@ -50,6 +119,42 @@ def test_failed_park_reopens_same_invocation(tmp_path, monkeypatch):
         parking.suspend(a, state)
     a.set_admission.assert_called_with("a" * 32, admit=True)
     assert not parking.receipt().exists()
+
+
+def test_automatic_suspend_pressure_and_restart(tmp_path, monkeypatch):
+    async def scenario():
+        m = gateway.Manager(registry.generate())
+        m.cfg["watch_systemd"] = True
+        h = m.scheduler.switch
+        path = tmp_path / "leases.json"
+        h.restore(path)
+        token = "a" * 32
+        row = dict(worker_state="ready", invocation=token)
+        m.inspect = AsyncMock(return_value=row)
+        m.manage = AsyncMock(return_value=dict(code=0, report=dict(suspended=True)))
+        monkeypatch.setattr(handover, "available_mib", lambda: 17000)
+        h.last_chat = time.monotonic() - 300
+        assert await h.borrow(m.fleet)
+        assert m.manage.call_args.args[0]["suspend"]
+        assert h.suspended == token
+        (tmp_path / "aimgr-parked-fleet").write_text(token)
+        h = handover.Handover(m.scheduler)
+        h.restore(path)
+        assert h.suspended == token
+        row.update(worker_state="suspended", invocation="b" * 32)
+        monkeypatch.setattr(handover, "available_mib", lambda: 6000)
+        await h.check_pressure()
+        assert m.manage.await_count == 1
+        row["invocation"] = token
+        h.pressure_retry = 0
+        m.manage.return_value = dict(code=0, report=dict(stopped=True))
+        await h.check_pressure()
+        assert m.manage.call_args.args[0] == dict(
+            action="stop", target="qwen4", expected_invocation=token
+        )
+        assert not h.suspended and h.parked == "qwen4"
+
+    asyncio.run(scenario())
 
 
 def test_start_phases_and_read_ahead(tmp_path, monkeypatch):

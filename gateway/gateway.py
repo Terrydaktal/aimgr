@@ -1,4 +1,4 @@
-"""Loopback inference gateway. Privileged operations use a separate Unix socket."""
+"""Loopback inference gateway. Forwarding, scheduling and administration share lifecycle guards."""
 
 import asyncio
 import json
@@ -9,6 +9,9 @@ import time
 from pathlib import Path
 
 import aiohttp
+from policy import profile, seconds
+from proxy import Router
+from streaming import Streaming, headers
 from adapters import TYPES
 from aiohttp import web
 from control import control_path
@@ -16,8 +19,9 @@ from maintenance import event, open_log
 from registry import CONFIG, digest
 from scheduler import Deferred, Scheduler, gpu_stats
 from telemetry.operations import Operations, current_job
+from telemetry.startup import Startup
 from telemetry.hub import Hub
-from telemetry.requests import counters, finish
+from telemetry.requests import counters
 from frame_cache import FrameCache
 from api_routes import (
     AUDIO,
@@ -27,8 +31,6 @@ from api_routes import (
     LEGACY,
     NATIVE,
     RESUME,
-    CHAT_HEALTH,
-    CHAT_MODELS,
     MANAGER_HEALTH,
     MANAGER_SCHEDULING,
     SCHEDULING,
@@ -39,7 +41,6 @@ from api_routes import (
     WORKLOADS,
     canonical,
     routes,
-    upstream as worker_path,
 )
 
 HERE = Path(__file__).resolve().parent
@@ -54,37 +55,7 @@ ACTIONS = {
     "handoff",
     "legacy",
 }
-HOP = {
-    "connection",
-    "content-length",
-    "transfer-encoding",
-    "keep-alive",
-    "proxy-authorization",
-    "proxy-authenticate",
-    "te",
-    "trailer",
-    "upgrade",
-    "host",
-    "expect",
-    "cookie",
-    "set-cookie",
-    "x-aimgr-client",
-    "x-frame-lease",
-    "x-aimgr-profile",
-}
-
-
-def headers(source):
-    excluded = HOP | {
-        v.strip().lower() for v in source.get("Connection", "").split(",")
-    }
-    return [(k, v) for k, v in source.items() if k.lower() not in excluded]
-
-
-def error(message, status=503):
-    return web.json_response(
-        {"error": {"message": message, "type": "aimgr_error"}}, status=status
-    )
+from gateway_errors import error
 
 
 async def execute(req):
@@ -132,7 +103,7 @@ def worker_request(name, action, options):
     return {"action": action, "target": name, **args}
 
 
-class Manager:
+class Manager(Router, Streaming):
     def __init__(self, config):
         self.cfg = config
         self.workers = config["workers"]
@@ -149,8 +120,10 @@ class Manager:
         self.blocked = set()
         self.jobs = set()
         self.started = time.monotonic()
+        self.chat_buffered = 0
         self.scheduler = Scheduler(self)
         self.frames = FrameCache()
+        self.startup = Startup(self)
         self.identities = {}
         self.operations = Operations(
             config.get("retention", {}).get("history_days", 30)
@@ -159,50 +132,32 @@ class Manager:
     def url(self, name):
         return f"http://127.0.0.1:{self.workers[name]['port']}"
 
-    async def select(self, request, body):
-        path = canonical(request.path)
-        if path in AUDIO:
-            return self.cfg["audio"]
-        if path in WORKLOADS:
-            return WORKLOADS[path]
-        if path in LEGACY:
-            return self.legacy
-        model = request.query.get("model")
-        if path in CHAT or path in NATIVE:
-            try:
-                payload = await asyncio.to_thread(json.loads, body)
-            except (ValueError, RecursionError):
-                return None
-            if not isinstance(payload, dict):
-                return None
-            if path in CHAT:
-                salt = payload.get("cache_salt")
-                if (
-                    payload.get("coherence_request_nonce")
-                    or isinstance(salt, str)
-                    and salt.startswith("qwen-chat-cache-v1:")
-                ):
-                    request["aimgr_app"] = "pi"
-            model = payload.get("model")
-            if not model and path in NATIVE:
-                return self.fleet
-        if model is not None or path in CHAT:
-            return self.models.get(model) if isinstance(model, str) else None
-        if path in (CHAT_HEALTH, CHAT_MODELS):
-            # Pi verifies exactly one advertised worker and its context window.
-            try:
-                async with asyncio.timeout(1):
-                    async with self.http.get(
-                        self.url(self.fleet) + "/health", allow_redirects=False
-                    ) as resp:
-                        if resp.status in (200, 503):
-                            return self.fleet
-            except (aiohttp.ClientError, TimeoutError):
-                pass
-            return self.legacy
-        return self.fleet
-
     async def proxy(self, request):
+        reserve = 0
+        if request.method == "POST" and canonical(request.path) in (*CHAT, *NATIVE):
+            reserve = (
+                request.content_length
+                if request.content_length is not None
+                else 64 * 2**20
+            )
+            if reserve > 64 * 2**20:
+                return error("Chat request too large", 413)
+            if (
+                self.chat_buffered + reserve
+                > self.scheduler.policy.get("chat_buffer_mib", 256) * 2**20
+            ):
+                return error("Chat request buffer full", 429)
+        self.chat_buffered += reserve
+        try:
+            return await self.route(request)
+        except web.HTTPException as exc:
+            if exc.status < 400:
+                raise
+            return error(exc.text or exc.reason, exc.status)
+        finally:
+            self.chat_buffered -= reserve
+
+    async def route(self, request):
         if "Origin" in request.headers or not re.fullmatch(
             r"(?:localhost|127\.0\.0\.1)(?::[0-9]+)?", request.host
         ):
@@ -271,7 +226,9 @@ class Manager:
             name = await self.select(request, None)
             if name not in self.workers:
                 return error("Unknown scheduling model", 400)
-            if request.method == "POST" and (name in self.draining or name in self.blocked):
+            if request.method == "POST" and (
+                name in self.draining or name in self.blocked
+            ):
                 return error(f"{name} is draining or changing state")
             return await self.chat_scheduling(request, name)
         if path == WORKERS:
@@ -303,6 +260,7 @@ class Manager:
             )
         if path == STREAM:
             return await self.telemetry.stream(request)
+        preparation = time.monotonic()
         background = path in AUDIO or path in WORKLOADS
         body = (
             await request.read()
@@ -320,6 +278,18 @@ class Manager:
                 else "other",
             )
             with self.operations.track(name, label) as job:
+                request_id = request.headers.get("X-Aimgr-Request-Id")
+                if request_id is not None and not re.fullmatch(
+                    r"[a-zA-Z0-9_.-]{1,64}", request_id
+                ):
+                    return error("Invalid request ID", 400)
+                job.update(
+                    start=preparation,
+                    request_id=request_id,
+                    task=asyncio.current_task(),
+                    priority="interactive" if path in CHAT else profile(request),
+                    prepare=round((time.monotonic() - preparation) * 1000),
+                )
                 response = await self.dispatch(request, path, name, body)
                 job.setdefault(
                     "outcome",
@@ -336,12 +306,20 @@ class Manager:
         if name is not None and name not in self.workers:
             return error("Unknown worker", 404)
         if request.method == "GET" and name and view is None:
-            (info,) = await asyncio.gather(self.inspect(name), return_exceptions=True)
+            (info,) = await asyncio.gather(
+                self.status_read(name), return_exceptions=True
+            )
             worker = self.workers[name]
-            return web.json_response({
-                "name": name, "model": worker["model"], "kind": worker["kind"],
-                "device": worker["device"], **self.telemetry.public_worker(info),
-            }, headers=no_store)
+            return web.json_response(
+                {
+                    "name": name,
+                    "model": worker["model"],
+                    "kind": worker["kind"],
+                    "device": worker["device"],
+                    **self.telemetry.public_worker(info),
+                },
+                headers=no_store,
+            )
 
         if "Sec-Fetch-Site" in request.headers:
             return error("Browser management requests are disabled", 403)
@@ -401,12 +379,15 @@ class Manager:
                 return error("Missing scheduling release identity")
             if request.method == "GET":
                 # The pinned legacy worker has a write-only control endpoint.
-                return web.json_response({
-                    "schema": "urn:qwen-r9700:chat-scheduling:v1",
-                    "max_priority": 2,
-                    "request_ownership": True,
-                    "tool_grace_seconds": 2,
-                }, headers=no_store)
+                return web.json_response(
+                    {
+                        "schema": "urn:qwen-r9700:chat-scheduling:v1",
+                        "max_priority": 2,
+                        "request_ownership": True,
+                        "tool_grace_seconds": 2,
+                    },
+                    headers=no_store,
+                )
 
         payload = None
         if request.method == "POST":
@@ -420,7 +401,12 @@ class Manager:
             except (ValueError, RecursionError):
                 return error("Invalid scheduling update", 400)
             if not isinstance(payload, dict) or set(payload) != {
-                "chat_id", "client", "answer", "sequence", "priority", "active"
+                "chat_id",
+                "client",
+                "answer",
+                "sequence",
+                "priority",
+                "active",
             }:
                 return error("Invalid scheduling fields", 400)
             if legacy:
@@ -429,13 +415,19 @@ class Manager:
         route = LEGACY["/v1/chat/priority"] if legacy else SCHEDULING
         try:
             async with self.http.request(
-                request.method, self.url(name) + route,
+                request.method,
+                self.url(name) + route,
                 params=None if legacy else request.query,
-                json=payload, headers=headers(request.headers),
-                allow_redirects=False, timeout=aiohttp.ClientTimeout(total=6),
+                json=payload,
+                headers=headers(request.headers),
+                allow_redirects=False,
+                timeout=aiohttp.ClientTimeout(total=6),
             ) as reply:
                 if reply.status not in (200, 400, 409, 503):
-                    return error("Scheduling endpoint unavailable", reply.status if 400 <= reply.status < 600 else 502)
+                    return error(
+                        "Scheduling endpoint unavailable",
+                        reply.status if 400 <= reply.status < 600 else 502,
+                    )
                 result = await reply.json(content_type=None)
                 if not isinstance(result, dict):
                     raise ValueError("Invalid scheduling reply")
@@ -456,7 +448,12 @@ class Manager:
             if name in self.draining:
                 return error(f"{name} is draining")
             try:
-                async with self.scheduler.switch.interactive(name):
+                async with self.scheduler.switch.interactive(
+                    name,
+                    deadline=seconds(
+                        request, self.scheduler.policy.get("queue_seconds", 120)
+                    ),
+                ):
                     if name in self.draining or name in self.blocked:
                         return error(f"{name} is draining or changing state")
                     label = request.get("aimgr_app", "other")
@@ -474,7 +471,11 @@ class Manager:
         if name in self.scheduler.lanes:
             try:
                 async with self.scheduler.admit(name, request) as payload:
+                    if isinstance(payload, web.Response):
+                        return payload
                     response = await self.forward(request, name, payload)
+                    if response.status < 400:
+                        current_job.get()["served"] = True
                     # Still holding this worker's lane. Only recycle our automatic
                     # lease, never a manually loaded or replacement invocation.
                     if (
@@ -493,112 +494,11 @@ class Manager:
                 return error(str(exc), exc.status)
         return await self.forward(request, name, body)
 
-    async def forward(self, request, name, body):
-        job = current_job.get() or {}
-        job.update(phase="inference", ready=time.monotonic())
-        writing = body is not None
-        stats = self.metrics[name]
-        if writing:
-            stats["last_request"] = int(time.time())
-            stats["requests"] += 1
-            stats["active"] += 1
-        response = None
-        start = time.monotonic()
-        code = 503
-        first = None
-        try:
-            path = canonical(request.path)
-            _, separator, query = request.raw_path.partition("?")
-            url = self.url(name) + worker_path(path) + separator + query
-            outgoing = headers(request.headers)
-            if path in WORKLOADS and path.endswith("/batch"):
-                outgoing = [
-                    (k, v)
-                    for k, v in outgoing
-                    if k.lower() not in {"content-length", "content-type"}
-                ]
-                outgoing.append(("Content-Type", "application/octet-stream"))
-            async with self.http.request(
-                request.method,
-                url,
-                data=body,
-                headers=outgoing,
-                allow_redirects=False,
-            ) as upstream:
-                code = upstream.status
-                if path in WORKLOADS and code == 200:
-                    for k in (
-                        "frames",
-                        "inference_ms",
-                        "oom_reductions",
-                        "decode_ms",
-                        "cache_hits",
-                        "width",
-                    ):
-                        value = upstream.headers.get("X-Worker-" + k.replace("_", "-"))
-                        if value is not None and value.isdigit() and len(value) < 12:
-                            stats["last_" + k] = int(value)
-                            if k in ("decode_ms", "inference_ms", "cache_hits"):
-                                row = self.scheduler.usage.rows.get(
-                                    (name, job.get("application", "other"))
-                                )
-                                if row is not None:
-                                    metric = "worker_" + k
-                                    row[metric] = row.get(metric, 0) + int(value)
-                            if k == "frames":
-                                job["frames"] = int(value)
-                                stats["frames"] = stats.get("frames", 0) + int(value)
-                if upstream.headers.get("X-Worker-Oom") == "1":
-                    self.operations.record(name, job.get("application", "other"), "oom")
-                    if upstream.status == 200:
-                        self.operations.record(
-                            name, job.get("application", "other"), "batch_retry"
-                        )
-                if upstream.status >= 400 and writing:
-                    stats["errors"] += 1
-                response = web.StreamResponse(
-                    status=upstream.status, headers=headers(upstream.headers)
-                )
-                await response.prepare(request)
-                async for chunk in upstream.content.iter_any():
-                    if first is None:
-                        first = time.monotonic()
-                    await response.write(chunk)
-                    if writing:
-                        stats["bytes"] += len(chunk)
-                await response.write_eof()
-                return response
-        except (asyncio.CancelledError, ConnectionResetError):
-            job["outcome"] = "cancelled"
-            if writing:
-                code = 499
-                stats["cancelled"] += 1
-            raise
-        except (aiohttp.ClientError, TimeoutError) as exc:
-            job["outcome"] = (
-                "timeout" if isinstance(exc, TimeoutError) else "disconnected"
-            )
-            code = 503
-            if writing:
-                stats["errors"] += 1
-            if response and response.prepared:
-                # Never mark an interrupted SSE stream as a successful completion.
-                if request.transport:
-                    request.transport.close()
-                return response
-            return error(f"{name} worker unreachable. Check aimgr status {name}")
-        finally:
-            if writing:
-                elapsed = finish(stats, start, first, code)
-                event(
-                    name,
-                    "inference",
-                    code=code,
-                    elapsed_ms=elapsed,
-                )
+    async def unit_info(self, name):
+        return await self.units.info(name, self.systemctl_info)
 
     @staticmethod
-    async def unit_info(name):
+    async def systemctl_info(name):
         proc = await asyncio.create_subprocess_exec(
             "systemctl",
             "--user",
@@ -627,8 +527,18 @@ class Manager:
                 continue
             unit = w.get("gpu_unit", w["unit"])
             if await self.unit_state(unit) not in ("inactive", "failed"):
+                if (
+                    target == self.cfg.get("audio")
+                    and n == self.fleet
+                    and self.scheduler.switch.parked == n
+                    and (await self.inspect(n))["worker_state"] == "suspended"
+                ):
+                    continue
                 return n
         return None
+
+    async def status_read(self, name):
+        return await self.inspect(name)
 
     async def inspect(self, name):
         worker = self.workers[name]
@@ -734,6 +644,8 @@ class Manager:
         if req.get("schema", "urn:aimgr:control:v1") != "urn:aimgr:control:v1":
             raise ValueError("Unsupported aimgr control schema")
         action, name = req["action"], req.get("target", "all")
+        if "suspend" in req and not automatic:
+            raise ValueError("Only automatic handover can suspend a worker")
         if req.get("device") is not None and (
             req["device"] not in ("auto", "gpu", "cpu")
             or action not in ("start", "load")
@@ -801,7 +713,9 @@ class Manager:
             raise ValueError("Specify a worker and a supported action")
         if action == "flush" and not self.adapters[name].flush:
             raise ValueError("Standalone flush requires a running Qwen3.8 worker")
-        if action in ("handoff", "legacy") or (action == "unload" and "contract" in req):
+        if action in ("handoff", "legacy") or (
+            action == "unload" and "contract" in req
+        ):
             if name not in self.cfg["profiles"] or (
                 action == "legacy" and name != self.legacy
             ):
@@ -877,8 +791,19 @@ class Manager:
                 in ("generating", "unreachable")
             ):
                 raise ValueError("Whisper is busy or unreachable")
+            began = time.time()
+            if (
+                starting
+                and self.cfg.get("watch_systemd")
+                and name == self.legacy
+                and await self.unit_state(self.workers[name]["unit"])
+                in ("inactive", "failed")
+            ):
+                self.startup.prefetch(name)
             start = time.monotonic()
             result = await execute(req)
+            if starting and result["code"] == 0 and time.monotonic() - start > 1:
+                self.startup.finished(name, began)
             if result["code"] == 75 and (result.get("report") or {}).get("reason"):
                 self.scheduler.reason[name] = result["report"]["reason"]
             if (
@@ -890,6 +815,13 @@ class Manager:
             if result["code"]:
                 self.operations.record(name, "manager", action + "_failed")
             report = result.get("report")
+            if result["code"] == 0:
+                self.scheduler.residency.record(
+                    name,
+                    op,
+                    round((time.monotonic() - start) * 1000),
+                    report if isinstance(report, dict) else {},
+                )
             event(
                 name,
                 action,
@@ -968,6 +900,7 @@ class Manager:
             finally:
                 stop.set()
                 await reaper
+                await self.scheduler.residency.save(force=True)
                 await self.operations.flush(self.scheduler.usage.report(self.workers))
                 if self.scheduler.tasks:
                     await asyncio.gather(*self.scheduler.tasks, return_exceptions=True)
@@ -1002,6 +935,10 @@ if __name__ == "__main__":
         except (OSError, ValueError, RuntimeError, KeyError, StopIteration) as exc:
             print(f"Unable to identify {name}: {exc}", file=sys.stderr)
     manager.operations.path = Path.home() / ".local/state/aimgr/statistics.sqlite"
+    manager.scheduler.residency.bind(
+        manager.operations.path.with_name("residency.json")
+    )
+    manager.cfg["watch_systemd"] = True
     manager.scheduler.restore(control_path().parent.parent / "aimgr-leases.json")
     app = manager.app()
     app.cleanup_ctx.append(manager.socket)

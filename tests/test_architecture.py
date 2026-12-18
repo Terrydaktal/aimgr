@@ -65,6 +65,9 @@ def test_manager_bundle_and_client_contract():
             "chat_backend.py",
             "host_control.py",
             "engines/radiance_cache_residency.py",
+            "telemetry/startup.py",
+            "parking.py",
+            "residency.py",
             "adapters.py",
             "registry.json",
             "maintenance.py",
@@ -199,6 +202,7 @@ def test_promote(monkeypatch, outcome):
 
         monkeypatch.setattr(gateway, "execute", execute)
         monkeypatch.setattr(m, "inspect", inspect)
+        s.residency.observe(name,"cpu",64,True)
         s.retry_at[name] = 0
         await s.expire()
         if outcome in ("pinned", "queued", "replaced"):

@@ -54,9 +54,14 @@ def manager(monkeypatch):
     return m
 
 
-@pytest.mark.parametrize("prefix,upload", [
-    ("/v1/images/", "upload"), ("/v1/frames/", "upload"), ("/v1/vision/", "frames"),
-])
+@pytest.mark.parametrize(
+    "prefix,upload",
+    [
+        ("/v1/images/", "upload"),
+        ("/v1/frames/", "upload"),
+        ("/v1/vision/", "frames"),
+    ],
+)
 def test_shared_frame_batch(manager, prefix, upload):
     async def scenario():
         app = web.Application()
@@ -80,14 +85,22 @@ def test_shared_frame_batch(manager, prefix, upload):
             async with client.post(url(upload), data=packet) as r:
                 lease = (await r.json())["lease"]
             # All three URL generations must share the same lease.
-            for path in ("/v1/images/clip/embed/batch", "/v1/clip/embed/batch", "/v1/vision/clip/batch"):
-                async with client.post(proxy.make_url(path), json={"lease": lease}) as r:
+            for path in (
+                "/v1/images/clip/embed/batch",
+                "/v1/clip/embed/batch",
+                "/v1/vision/clip/batch",
+            ):
+                async with client.post(
+                    proxy.make_url(path), json={"lease": lease}
+                ) as r:
                     assert await r.read() == b"{}\n" + packet
             async with client.post(
                 url("release"), headers={"X-Frame-Lease": lease}
             ) as r:
                 assert r.status == 200 and not manager.frames.used
-            async with client.post(proxy.make_url("/v1/images/clip/embed/batch"), json={"lease": lease}) as r:
+            async with client.post(
+                proxy.make_url("/v1/images/clip/embed/batch"), json={"lease": lease}
+            ) as r:
                 assert r.status == 410 and not manager.scheduler.buffered
 
     asyncio.run(scenario())
@@ -563,7 +576,11 @@ def test_workload_routes_and_aliases(manager):
     assert len(ALIASES) == 42
     assert len(pairs) == len(list(routes(manager.workers)))
     assert {path.split("/")[2] for _, path in public} == {
-        "manager", "chat", "images", "text", "transcription"
+        "manager",
+        "chat",
+        "images",
+        "text",
+        "transcription",
     }
     renamed = {
         "/v1/health": "/v1/chat/health",
@@ -583,14 +600,20 @@ def test_workload_routes_and_aliases(manager):
             renamed["/v1/" + op + suffix] = "/v1/images/" + op + suffix
     assert renamed.items() <= ALIASES.items()
     for alias, target in ALIASES.items():
-        assert {m for m, p in pairs if p == alias} == {m for m, p in public if p == target}
+        assert {m for m, p in pairs if p == alias} == {
+            m for m, p in public if p == target
+        }
 
     async def exercise():
         async def echo(req):
-            return web.json_response({
-                "method": req.method, "path": req.path, "query": list(req.query.items()),
-                "data": (await req.read()).decode(),
-            })
+            return web.json_response(
+                {
+                    "method": req.method,
+                    "path": req.path,
+                    "query": list(req.query.items()),
+                    "data": (await req.read()).decode(),
+                }
+            )
 
         app = web.Application()
         app.router.add_route("*", "/{rest:.*}", echo)
@@ -604,21 +627,31 @@ def test_workload_routes_and_aliases(manager):
             async with client.get(proxy.make_url("/v1/images/capabilities")) as reply:
                 assert set((await reply.json())["models"]) == set(WORKLOADS.values())
                 assert not manager.calls
-            async with client.post(proxy.make_url("/v1/images/upload"), data=b"[1]\nx") as reply:
+            async with client.post(
+                proxy.make_url("/v1/images/upload"), data=b"[1]\nx"
+            ) as reply:
                 lease = (await reply.json())["lease"]
             for old, path in ALIASES.items():
-                if path.startswith("/v1/manager/") or (path.startswith("/v1/images/") and path not in WORKLOADS):
+                if path.startswith("/v1/manager/") or (
+                    path.startswith("/v1/images/") and path not in WORKLOADS
+                ):
                     continue
                 method = "GET" if ("GET", path) in public else "POST"
                 frame_batch = path in WORKLOADS and path.endswith("/batch")
                 data = b"abc" if method == "POST" else None
-                if path == "/v1/chat/text-completions" or old.startswith("/v1/chat/completions/"):
-                    data = json.dumps({"model": manager.workers[manager.fleet]["model"]}).encode()
+                if path == "/v1/chat/text-completions" or old.startswith(
+                    "/v1/chat/completions/"
+                ):
+                    data = json.dumps(
+                        {"model": manager.workers[manager.fleet]["model"]}
+                    ).encode()
                 if frame_batch:
                     data = ('{"lease":"' + lease + '"}').encode()
                 for url in (path, old):
                     query = "?embeddings=1&k=a%20b&k=c"
-                    async with client.request(method, proxy.make_url(url + query), data=data) as reply:
+                    async with client.request(
+                        method, proxy.make_url(url + query), data=data
+                    ) as reply:
                         assert reply.status == 200, (url, await reply.text())
                         report = await reply.json()
                     expected = {
@@ -629,12 +662,14 @@ def test_workload_routes_and_aliases(manager):
                         expected = "/infer/batch" if frame_batch else "/infer"
                         assert manager.metrics[WORKLOADS[path]]["requests"] > 0
                     assert report == {
-                        "method": method, "path": expected,
+                        "method": method,
+                        "path": expected,
                         "query": [["embeddings", "1"], ["k", "a b"], ["k", "c"]],
                         "data": "{}\n[1]\nx" if frame_batch else (data or b"").decode(),
                     }
-            async with client.post(proxy.make_url("/v1/images/release"),
-                                   headers={"X-Frame-Lease": lease}) as reply:
+            async with client.post(
+                proxy.make_url("/v1/images/release"), headers={"X-Frame-Lease": lease}
+            ) as reply:
                 assert reply.status == 200 and manager.frames.used == 0
             async with client.post(proxy.make_url("/v1/text/embed/batch")) as reply:
                 assert reply.status == 404
@@ -642,42 +677,50 @@ def test_workload_routes_and_aliases(manager):
     asyncio.run(asyncio.wait_for(exercise(), 12))
 
 
-def test_unhealthy_worker_only_recycles_own_idle_invocation(manager,monkeypatch):
+def test_unhealthy_worker_only_recycles_own_idle_invocation(manager, monkeypatch):
     async def scenario():
-        s=manager.scheduler
-        manager.running["clip"]="ours"
-        s.changed("clip",{"started":True,"device":"gpu","InvocationID":"ours"},True)
-        s.start_times["clip"]-=100
+        s = manager.scheduler
+        manager.running["clip"] = "ours"
+        s.changed(
+            "clip", {"started": True, "device": "gpu", "InvocationID": "ours"}, True
+        )
+        s.start_times["clip"] -= 100
+
         async def inspect(name):
-            return {"worker_state":"unreachable","invocation":manager.running[name]}
-        monkeypatch.setattr(manager,"inspect",inspect)
+            return {"worker_state": "unreachable", "invocation": manager.running[name]}
+
+        monkeypatch.setattr(manager, "inspect", inspect)
         for _ in range(2):
             s.adaptive.probe_at.clear()
             await s.recover("clip")
         assert not manager.calls
-        manager.running["clip"]="replacement"
+        manager.running["clip"] = "replacement"
         s.adaptive.probe_at.clear()
         await s.recover("clip")
         assert not manager.calls
-        manager.running["clip"]="ours"
+        manager.running["clip"] = "ours"
         for _ in range(3):
             s.adaptive.probe_at.clear()
             await s.recover("clip")
-        assert manager.calls==[{"target":"clip","action":"stop","expected_invocation":"ours"}]
+        assert manager.calls == [
+            {"target": "clip", "action": "stop", "expected_invocation": "ours"}
+        ]
+
     asyncio.run(scenario())
 
 
 def test_speculative_load_respects_foreground_and_manual_selection(manager):
     async def scenario():
-        s=manager.scheduler
-        manager.metrics["qwen4"]["active"]=1
+        s = manager.scheduler
+        manager.metrics["qwen4"]["active"] = 1
         await s.preload("face")
         assert not manager.calls
-        manager.metrics["qwen4"]["active"]=0
-        manager.running["face"]="pinned"
+        manager.metrics["qwen4"]["active"] = 0
+        manager.running["face"] = "pinned"
         await s.preload("face")
         assert not manager.calls
         manager.running.clear()
         await s.preload("face")
-        assert manager.calls[0]["if_free"] and manager.calls[0]["device"]=="gpu"
+        assert manager.calls[0]["if_free"] and manager.calls[0]["device"] == "gpu"
+
     asyncio.run(scenario())

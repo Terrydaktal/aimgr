@@ -188,6 +188,8 @@ def bundle():
         "scheduler/residency.py",
         "scheduler/admission.py",
         "scheduler/batching.py",
+        "gateway/proxy.py",
+        "gateway/streaming.py",
     ):
         files[Path(module).name] = (ROOT / module).read_bytes()
     files["cache_deployment.py"] = (

@@ -5,20 +5,19 @@ import json
 import logging
 import time
 from collections import Counter
-from contextlib import AsyncExitStack, asynccontextmanager
 from pathlib import Path
 
-from api_routes import canonical, WORKLOADS
 from handover import Handover
-from adaptive import Adaptive, shape
+from adaptive import Adaptive
 from telemetry.operations import current_job
 from telemetry.usage import Usage, budgets, read_peaks
 
 
-class Deferred(Exception):
-    def __init__(self, message, status=503):
-        super().__init__(message)
-        self.status = status
+from policy import Policy
+from placement import Placement
+from residency import Residency
+from batching import Batcher
+from admission import Admission, Deferred
 
 
 def gpu_stats(cfg):
@@ -37,7 +36,7 @@ def gpu_stats(cfg):
         return {}
 
 
-class Scheduler:
+class Scheduler(Admission):
     def __init__(self, manager):
         self.manager = manager
         self.policy = manager.cfg.get("scheduler", {})
@@ -45,7 +44,12 @@ class Scheduler:
             n: asyncio.Lock() for n, w in manager.workers.items() if "idle_seconds" in w
         }
         self.gpu = asyncio.Lock()
-        self.foreground = {}
+        self.policy_queue = Policy()
+        self.notify = self.policy_queue.notify
+        self.placement = Placement()
+        self.residency = Residency(self)
+        self.batcher = Batcher()
+        self._pending_peaks = False
         self.bulk_until = {}
         self.buffered = 0
         self.clients = {name: {} for name in self.lanes}
@@ -97,6 +101,10 @@ class Scheduler:
 
     def observe(self, sample, vram):
         self.usage.sample(sample, vram)
+        sample = sample or {}
+        used, total = sample.get("vram_used_bytes"), sample.get("vram_total_bytes")
+        if type(used) is int and type(total) is int and 0 <= used <= total:
+            self.residency.capacity((total - used) // 2**20)
         changed = False
         for name, value in (vram or {}).items():
             if name in self.adaptive.profiles and self.manager.metrics[name]["active"]:
@@ -110,23 +118,42 @@ class Scheduler:
             self.persist_peaks()
 
     def persist_peaks(self):
+        # Store a single latest value per event-loop turn, synchronously only
+        # for offline callers. Admission performs a barrier before GPU startup.
+        if not self.peak_path:
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return self._write_peaks()
+        self._pending_peaks = True
+        if getattr(self, "writer", None) is None or self.writer.done():
+            self.writer = loop.create_task(self._flush_peaks())
+            self.tasks.add(self.writer)
+            self.writer.add_done_callback(self.tasks.discard)
+
+    async def _flush_peaks(self):
+        while self._pending_peaks:
+            self._pending_peaks = False
+            await asyncio.to_thread(self._write_peaks, self._peak_data())
+
+    def _peak_data(self):
+        return {
+            n: {
+                "model": self.manager.workers[n]["model"],
+                "bytes": b,
+                "build": self.adaptive.builds.get(n),
+                "shapes": dict(self.adaptive.samples.get(n, {})),
+                "profile": self.adaptive.profiles.get(n),
+            }
+            for n, b in self.peaks.items()
+        }
+
+    def _write_peaks(self, data=None):
         if self.peak_path:
             tmp = self.peak_path.with_suffix(".tmp")
             try:
-                tmp.write_text(
-                    json.dumps(
-                        {
-                            n: {
-                                "model": self.manager.workers[n]["model"],
-                                "bytes": b,
-                                "build": self.adaptive.builds.get(n),
-                                "shapes": self.adaptive.samples.get(n, {}),
-                                "profile": self.adaptive.profiles.get(n),
-                            }
-                            for n, b in self.peaks.items()
-                        }
-                    )
-                )
+                tmp.write_text(json.dumps(self._peak_data() if data is None else data))
                 tmp.replace(self.peak_path)
             except OSError:
                 logging.getLogger(__name__).warning(
@@ -144,6 +171,9 @@ class Scheduler:
             return
         self.retry_at[name] = time.monotonic() + self.policy["promotion_retry_seconds"]
         self.revisions[name] += 1
+        self.residency.reconsider.discard(name)
+        if not report.get("started"):
+            self.residency.opportunities(released=True)
         if report.get("started"):
             self.start_times[name] = time.monotonic()
         if automatic and report.get("started") and report.get("InvocationID"):
@@ -155,6 +185,7 @@ class Scheduler:
             self.last[name] = time.monotonic()
         else:
             self.leases.pop(name, None)
+        self.notify()
         self.reason[name] = report.get("fallback_reason")
         self.save()
 
@@ -168,7 +199,9 @@ class Scheduler:
         }
 
     def idle_for(self, name):
-        return self.adaptive.idle(name, self.manager.workers[name]["idle_seconds"])
+        base = self.adaptive.idle(name, self.manager.workers[name]["idle_seconds"])
+        recent = sum(t > time.monotonic() - 300 for t in self.adaptive.recent[name])
+        return self.residency.retention(name, self.placement.idle(name, base, recent))
 
     def snapshot(self):
         """Read only in-memory scheduling state, without probing or waking workers."""
@@ -177,10 +210,17 @@ class Scheduler:
             "schema": "urn:aimgr:scheduling:v1",
             "handover": self.switch.state(),
             "buffered_bytes": self.buffered,
-            "policy": {key: self.policy[key] for key in (
-                "max_pending", "queue_seconds", "chat_idle_seconds",
-                "buffer_mib", "promotion_retry_seconds",
-            ) if key in self.policy},
+            "policy": {
+                key: self.policy[key]
+                for key in (
+                    "max_pending",
+                    "queue_seconds",
+                    "chat_idle_seconds",
+                    "buffer_mib",
+                    "promotion_retry_seconds",
+                )
+                if key in self.policy
+            },
             "workers": {
                 name: {
                     "active": counts["active"],
@@ -315,6 +355,8 @@ class Scheduler:
             or m.metrics[name]["active"]
         ):
             return
+        if not self.residency.should_promote(name):
+            return
         self.retry_at[name] = time.monotonic() + self.policy["promotion_retry_seconds"]
         info = await m.inspect(name)
         if (
@@ -333,6 +375,8 @@ class Scheduler:
             or m.metrics[name]["queued"]
         ):
             return
+        self.residency.reconsider.discard(name)
+        self.residency.attempts[name] += 1
         last = self.last[name]
         result = await m.manage(
             {"target": name, "action": "promote", "expected_invocation": lease["id"]},
@@ -341,6 +385,9 @@ class Scheduler:
         if self.leases.get(name) is not lease and name in self.leases:
             self.last[name] = last
         if result["code"]:
+            self.residency.deferred[name] += 1
+            if result["code"] == 75:
+                self.residency.blocked[name] = lease["id"]
             self.reason[name] = (result.get("report") or {}).get(
                 "reason", "GPU promotion deferred"
             )
@@ -417,6 +464,7 @@ class Scheduler:
                     or self.switch.parked
                 ):
                     return
+                m.startup.prefetch(name)
                 # Use ordinary hardware guards. Speculation must never displace a worker.
                 await m.manage(
                     {
@@ -431,18 +479,25 @@ class Scheduler:
             logging.exception("Predictive start failed for %s", name)
 
     async def expire(self):
+        await self.switch.check_pressure()
         if hasattr(self.manager, "frames"):
             self.manager.frames.expire()
         for n in list(self.leases):
             await self.recover(n)
             if n not in self.leases:
                 continue
-            if time.monotonic() - self.last[n] >= self.idle_for(
+            if self.policy_queue.held(n):
+                continue
+            retention = self.idle_for(n)
+            if self.leases[n]["device"] == "cpu" and retention <= 15:
+                self.bulk_until.pop(n, None)
+            if time.monotonic() - self.last[
                 n
-            ) and time.monotonic() >= self.bulk_until.get(n, 0):
+            ] >= retention and time.monotonic() >= self.bulk_until.get(n, 0):
                 await self.release(n)
             elif (
-                time.monotonic() >= self.retry_at.get(n, float("inf"))
+                n in self.residency.reconsider
+                and time.monotonic() >= self.retry_at.get(n, float("inf"))
                 and self.manager.workers[n]["idle_seconds"]
                 - (time.monotonic() - self.last[n])
                 > 30
@@ -457,6 +512,7 @@ class Scheduler:
             except TimeoutError:
                 try:
                     await self.expire()
+                    await self.residency.save()
                     fleet = self.manager.fleet
                     if self.manager.metrics[fleet]["active"]:
                         sample = await self.manager.telemetry.native.read(
@@ -492,12 +548,16 @@ class Scheduler:
                 if self.waiting.get(name) != "Waiting for interactive chat":
                     self.yields[name] += 1
                 self.waiting[name] = "Waiting for interactive chat"
-                await asyncio.sleep(0.1)
+                await self.policy_queue.wait(0.1)
                 continue
             if name in m.transition:
-                await asyncio.sleep(0.15)
+                await self.policy_queue.wait(0.15)
                 continue
-            info = await m.inspect(name)
+            info = await (
+                m.status_read(name)
+                if m.cfg.get("watch_systemd") and not started and name in self.leases
+                else m.inspect(name)
+            )
             state = info["worker_state"]
             if job := current_job.get():
                 job["phase"] = info.get("stage") or self.waiting.get(name) or state
@@ -534,10 +594,28 @@ class Scheduler:
                         if owner in self.leases:
                             await self.background(self.release(owner))
                         elif m.workers[owner]["kind"] == "chat":
-                            await self.background(self.switch.borrow(owner))
+                            if await self.background(self.switch.borrow(owner)):
+                                continue
                         self.waiting[name] = f"Waiting for {owner} to release the GPU"
-                        await asyncio.sleep(1)
+                        await self.policy_queue.wait(1)
                         continue
+                if (
+                    worker["adapter"] == "python"
+                    and name not in self.prefer_cpu
+                    and job
+                    and job.get("priority") == "background"
+                    and time.monotonic() - self.usage.observed < 2.5
+                ):
+                    for victim in self.residency.victims(name, job.get("items", 1)):
+                        if self.switch.busy() or self.policy_queue.held(victim):
+                            break
+                        await self.background(self.release(victim))
+                if getattr(self, "writer", None):
+                    await asyncio.shield(self.writer)
+                if job:
+                    previous_commit = job.get("committed", False)
+                    job["committed"] = True
+                    job["load_start"] = time.monotonic()
                 result = await self.background(
                     m.manage(
                         {
@@ -559,206 +637,15 @@ class Scheduler:
                     )
                 )
                 if result["code"] == 75:
+                    if job:
+                        job["committed"] = previous_commit
                     self.waiting[name] = (result.get("report") or {}).get(
                         "reason", "GPU busy"
                     )
-                    await asyncio.sleep(0.5)
+                    await self.policy_queue.wait(0.5)
                     continue
                 if result["code"]:
                     self.adaptive.failed(name)
                     raise Deferred(result.get("error") or f"{name} start failed")
                 started = True
-            await asyncio.sleep(0.25)
-
-    @asynccontextmanager
-    async def slot(self, lock, bulk):
-        # Interactive requests may pass queued bulk jobs, never interrupt active
-        # inference. Bound preference so a stream of queries cannot starve indexing.
-        start = time.monotonic()
-        if not bulk:
-            self.foreground[lock] = self.foreground.get(lock, 0) + 1
-        try:
-            while True:
-                if (
-                    not bulk
-                    or time.monotonic() - start >= 2
-                    or not self.foreground.get(lock)
-                ):
-                    await lock.acquire()
-                    if (
-                        not bulk
-                        or time.monotonic() - start >= 2
-                        or not self.foreground.get(lock)
-                    ):
-                        break
-                    lock.release()
-                await asyncio.sleep(0.01)
-        finally:
-            if not bulk:
-                self.foreground[lock] -= 1
-        try:
-            yield
-        finally:
-            lock.release()
-
-    @asynccontextmanager
-    async def admit(self, name, request):
-        m = self.manager
-        stats = m.metrics[name]
-        # One hour of mono 16 kHz FLAC can exceed 64 MiB. All reservations
-        # still count towards the global background buffer budget.
-        path = canonical(request.path)
-        if m.workers[name]["adapter"] == "python":
-            limit = 16 * 2**20
-        elif path == "/v1/transcription/batch":
-            limit = 48 * 2**20
-        else:
-            limit = 128 * 2**20 if path == "/v1/transcription/segments" else 64 * 2**20
-        size = request.content_length
-        if size is not None and size > limit:
-            raise Deferred("Input too large", 413)
-        reserve = size if size is not None else limit
-        batch = path in WORKLOADS and path.endswith("/batch")
-        bulk = request.headers.get("X-Aimgr-Profile") == "bulk"
-        if batch:
-            reserve, limit = limit, 64000
-            if size is not None and size > limit:
-                raise Deferred("Batch metadata too large", 413)
-        if (
-            stats["queued"] >= self.policy["max_pending"]
-            or self.buffered + reserve > self.policy["buffer_mib"] * 2**20
-        ):
-            stats["rejected"] += 1
-            raise Deferred("Background queue full", 429)
-        # Advisory attribution only. Never use client labels for priority,
-        # authorisation or placement, or retain arbitrary request headers.
-        label = request.headers.get("X-Aimgr-Client")
-        if label not in {"diarise", "tgbackman", "iris"}:
-            label = "other"
-        client = self.clients[name].setdefault(
-            label, {"active": 0, "queued": 0, "requests": 0}
-        )
-        client["queued"] += 1
-        self.buffered += reserve
-        stats["queued"] += 1
-        pending = True
-        job = current_job.get() or {}
-        start = time.monotonic()
-        try:
-            async with AsyncExitStack() as stack:
-                try:
-                    async with asyncio.timeout(self.policy["queue_seconds"]):
-                        body = bytearray()
-                        async for chunk in request.content.iter_chunked(65536):
-                            if len(body) + len(chunk) > limit:
-                                raise Deferred("Input too large", 413)
-                            body.extend(chunk)
-                        if not body:
-                            raise Deferred("Empty input", 400)
-                        if batch:
-                            metadata = body
-                            body = m.frames.resolve(body)
-                            packet_token = json.loads(metadata)["lease"]
-                        await stack.enter_async_context(
-                            self.slot(self.lanes[name], bulk)
-                        )
-                        stack.callback(self.waiting.pop, name, None)
-                        if name == "minilm":
-                            # Small one-off lookups avoid loading a GPU encoder.
-                            # Never evict an already warm worker to change placement.
-                            self.prefer_cpu.discard(name)
-                            if not bulk and len(body) <= 4096:
-                                try:
-                                    query = json.loads(body)
-                                    if (
-                                        isinstance(query, dict)
-                                        and query.get("precision", "fp32") == "fp32"
-                                        and isinstance(query.get("texts"), list)
-                                        and 1 <= len(query["texts"]) <= 4
-                                    ):
-                                        self.prefer_cpu.add(name)
-                                except (ValueError, RecursionError):
-                                    pass
-                        if batch:
-                            opts = json.loads(body.split(b"\n", 1)[0])
-                            self.adaptive.profiles[name] = shape(opts)
-                            self.persist_peaks()
-                            stack.callback(self.adaptive.profiles.pop, name, None)
-                        while True:
-                            job["phase"] = "checking worker"
-                            cold = name not in self.leases
-                            t = time.monotonic()
-                            device = await self.ready(name)
-                            if cold and name in self.leases:
-                                job["load"] = round(1000 * (time.monotonic() - t))
-                            job["phase"] = "waiting for slot"
-                            if device != "gpu":
-                                break
-                            revision = self.revisions[name]
-                            self.waiting[name] = "Waiting for GPU slot"
-                            async with AsyncExitStack() as slot:
-                                await slot.enter_async_context(
-                                    self.slot(self.gpu, bulk)
-                                )
-                                while self.switch.busy() or self.switch.lock.locked():
-                                    if (
-                                        self.waiting.get(name)
-                                        != "Waiting for chat to finish"
-                                    ):
-                                        self.yields[name] += 1
-                                    self.waiting[name] = "Waiting for chat to finish"
-                                    if name in m.draining:
-                                        raise Deferred(f"{name} is draining")
-                                    await asyncio.sleep(0.1)
-                                # A queued job may have yielded its worker for chat.
-                                if (
-                                    revision != self.revisions[name]
-                                    or name in m.transition
-                                ):
-                                    continue
-                                self.switch.running_gpu = name
-                                stack.push_async_exit(slot.pop_all())
-                                stack.callback(
-                                    setattr, self.switch, "running_gpu", None
-                                )
-                                break
-                except TimeoutError as exc:
-                    stats["timeouts"] += 1
-                    raise Deferred(
-                        f"{name} queue timed out. {self.waiting.get(name) or 'Worker busy or loading'}"
-                    ) from exc
-                if name in m.draining or name in m.blocked or name in m.transition:
-                    raise Deferred(f"{name} is changing state")
-                self.waiting.pop(name, None)
-                stats["queued"] -= 1
-                client["queued"] -= 1
-                client["active"] += 1
-                client["requests"] += 1
-                pending = False
-                if bulk and m.workers[name]["adapter"] == "python":
-                    self.bulk_until[name] = time.monotonic() + 240
-                stats["last_wait_ms"] = round((time.monotonic() - start) * 1000)
-                self.adaptive.recent[name].append(time.monotonic())
-                if batch and name in self.adaptive.rgb:
-                    body = await m.frames.pixels(packet_token, body)
-                if (
-                    batch
-                    and bulk
-                    and (name, opts.get("next_worker"))
-                    in (("clip", "face"), ("face", "ocr"))
-                ):
-                    task = asyncio.create_task(self.preload(opts["next_worker"]))
-                    self.tasks.add(task)
-                    task.add_done_callback(self.tasks.discard)
-                with self.usage.request(name, label, device):
-                    yield body
-        finally:
-            if batch:
-                self.persist_peaks()
-            self.buffered -= reserve
-            if pending:
-                stats["queued"] -= 1
-                client["queued"] -= 1
-            else:
-                client["active"] -= 1
-            self.last[name] = time.monotonic()
+            await self.policy_queue.wait(0.25)
