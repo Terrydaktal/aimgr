@@ -29,9 +29,7 @@ def test_source_indexes_stay_inside_the_workspace():
 
 
 def test_qwen4_release_matches_the_live_qualification_receipt():
-    receipt = json.loads(
-        (ROOT / "benchmarks/results/qwen4-2101-live-20261217.json").read_text()
-    )
+    receipt = json.loads((NATIVE / "qualification.json").read_text())
     from qwen_r9700_lab.kv_cache_store import QUALIFIED
 
     assert QUALIFIED[receipt["deployment_id"]] == receipt["fingerprint"]
@@ -44,6 +42,18 @@ def test_qwen4_release_matches_the_live_qualification_receipt():
     assert hashlib.sha256((NATIVE / "radiance.yaml").read_bytes()).hexdigest() == hashes["radiance.yaml"]
     unit = NATIVE / "qwen4-radiance.service"
     assert hashlib.sha256(unit.read_bytes()).hexdigest() == receipt["verified_live_unit_sha256"]
+    profile = json.loads((ROOT.parent / "aimgr/configs/profiles.json").read_text())
+    assert profile["backends"]["qwen4"]["release"] == receipt["release"]
+    if "snapshot-reference" in unit.read_text() or "snapshot_reference_sha256" in receipt:
+        previous = json.loads(
+            (ROOT / "benchmarks/results/qwen4-2101-live-20261217.json").read_text()
+        )
+        assert receipt["snapshot_reference_sha256"] == previous["hashes"]["radiance"]
+        assert receipt["previous_release"] == previous["release"]
+        assert receipt["tier_path"] == previous["tier_path"]
+        assert receipt["fingerprint"] == previous["fingerprint"]
+        assert f'{receipt["tier_path"]}:/snapshots ' in unit.read_text()
+        assert "/snapshot-reference:/run/coherence-snapshot-reference:ro" in unit.read_text()
     for key in ("qwen4_service", "qwen4_runtime"):
         assert Path(receipt[key]).name == receipt["release"]
         assert receipt[key] in unit.read_text()

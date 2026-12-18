@@ -42,7 +42,7 @@ Historical records distinguish recovered build details from observations. Embedd
 
 ## Build, check and promote
 
-For Qwen4 follow the [Radiance 2.10.1 preparation and build procedure](../llm/qwen4/upstream-2.10.1/README.md). Start with a clean archive of the pinned revision. The five patches, ABI 51 plugins and runtime manifest form one release. The [live receipt](../benchmarks/results/qwen4-2101-live-20261217.json) records the verified service, binaries and rollback ID.
+For Qwen4 follow the [Radiance 2.10.1 preparation and build procedure](../llm/qwen4/upstream-2.10.1/README.md). Start with a clean archive of the pinned revision. The five patches, ABI 51 plugins and runtime manifest form one release. The [live receipt](../llm/qwen4/qualification.json) records the verified service, binaries and rollback ID.
 
 The [2.6.0 patch series](../llm/qwen4/) targets a different tree. Keep its runtime, service, snapshot identity and plugins together for rollback. The priority preemption and draft-window disk experiments are outside both production series.
 
