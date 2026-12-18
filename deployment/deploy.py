@@ -178,8 +178,12 @@ def bundle():
         }.get(name, "deployment" if name.endswith(".service") else "")
         files[name] = (HERE / source / name).read_bytes()
     for module in (
+        "api/gateway_errors.py",
         "models/catalog.py",
         "workers/unit_state.py",
+        "scheduler/policy.py",
+        "scheduler/placement.py",
+        "scheduler/batching.py",
     ):
         files[Path(module).name] = (ROOT / module).read_bytes()
     files["cache_deployment.py"] = (
