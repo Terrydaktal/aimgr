@@ -1,0 +1,12 @@
+{
+  "verified_at": "2026-12-14T15:40:54Z",
+  "qwen38_service": "/mnt/ai-nvme/llm/qwen/services/qwen3.8/releases/admission-6f6e7d0d",
+  "qwen38_runtime": "/mnt/ai-nvme/llm/qwen/runtime/qwen3.8",
+  "qwen38_launcher_sha256": "9c2c53e518e4bd158dec7599d58fdf3582d6c28f2f7b218aec2c098f96a218c0",
+  "qwen4_service": "/mnt/ai-nvme/llm/qwen/services/qwen4/releases/mixed-prefill-e373b946801bf32e",
+  "qwen4_runtime": "/mnt/ai-nvme/llm/qwen/runtime/qwen4/releases/mixed-prefill-e373b946801bf32e",
+  "qwen4_deployed_manifest_sha256": "0a7b2e418c8e4b4df769f288ecabd7061c8ec2a7be2ddd184dc139f4e9ab2096",
+  "previous_unit_sha256": "b9ba37c74f6da398c2b78683b2cc7e78189910933a59c5cd866ad69380aefb42",
+  "verified_live_unit_sha256": "266fd656416cdfb9a3b5df7d84d2a1273a40a3019ac44040140565819dc1fb80",
+  "verification": "Pi preflight, systemd unit verification, file hashes and offline read-only Podman mount checks. No GPU inference."
+}

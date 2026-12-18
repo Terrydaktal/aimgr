@@ -1,0 +1,9 @@
+{
+  "verified_at": "2026-12-14T15:00:49Z",
+  "model_root": "/mnt/ai-nvme/llm/qwen/models",
+  "qwen38_snapshot_root": "/mnt/ai-nvme/llm/qwen/snapshots/qwen3.8",
+  "qwen38_launcher_sha256": "0363f6bb1b7b01dae591aa23812ca19fa00805f1f27d429eec945d1e10c08f0f",
+  "tier_path": "/mnt/ai-nvme/llm/qwen/snapshots/qwen4/edit-preview-814e174060312947",
+  "previous_unit_sha256": "579bb58b3a7659576ad5625d408fa815203dfbe3d9003eb9f400e77d8f19df06",
+  "verified_live_unit_sha256": "b9ba37c74f6da398c2b78683b2cc7e78189910933a59c5cd866ad69380aefb42"
+}

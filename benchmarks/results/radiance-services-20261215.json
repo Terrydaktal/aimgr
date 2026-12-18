@@ -1,0 +1,12 @@
+{
+  "host": "ai",
+  "qwen38_runtime": "/mnt/ai-nvme/llm/qwen/runtime/qwen3.8/releases/layout-cf1db0a9d7ea0ef6",
+  "qwen38_service": "/mnt/ai-nvme/llm/qwen/services/qwen3.8/releases/layout-cf1db0a9d7ea0ef6",
+  "qwen38_cache": "/mnt/ai-nvme/llm/qwen/cache/qwen3.8",
+  "qwen38_state": "/mnt/ai-nvme/llm/qwen/state/qwen3.8",
+  "qwen38_launcher_sha256": "544f6a57632767b3fccd2d077f7fd773487531bacffc5050a31c7e584d44c1e0",
+  "qwen38_data_abi": "c950b8bd7955820b387d91f7d66d10749ce53dec3af78c5dc4c4b8fe751fda1d",
+  "qwen38_runtime_abi": "cf1db0a9d7ea0ef6d4360b232cbbfbd4fdbba2c6435d6110776dc3351c7369d2",
+  "verified_handover": ["qwen4", "qwen38", "qwen4"],
+  "health": {"qwen38": "ready", "qwen4": "ready", "minilm": "ready"}
+}

@@ -1,0 +1,7 @@
+{
+  "verified_at": "2026-12-14T13:50:58Z",
+  "model_root": "/mnt/ai-nvme/qwen/models",
+  "qwen38_launcher_sha256": "6bfe97d53a942811fd0601695d6824420c64b1e1066391244453863b4b6ffd64",
+  "previous_unit_sha256": "2bd8c9dd7a1bd6e2058f30e27b3487f7159a8885cc650cb36cc500d8f10cdb3d",
+  "verified_live_unit_sha256": "9877933f7a9f747cc986a50b45746b362541f9dd696c97d839399f2405f123f5"
+}
