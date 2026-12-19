@@ -175,3 +175,26 @@ def test_loading_whisper_reserves_only_its_unspent_budget(host, monkeypatch):
     host.memory["mem_info_vram_used"] = 22
     assert host.life.python_worker(dict(req, device="gpu"), host.cfg) == 75
     assert host.life.run(dict(target="qwen4", action="start"), host.cfg) == 75
+
+
+def test_native_resume_requires_matching_gpu_leases_and_memory(
+    host, monkeypatch, tmp_path
+):
+    from telemetry import usage
+
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path))
+    monkeypatch.setattr(usage, "current_residency", lambda cfg: {"clip": 2 << 30})
+    monkeypatch.setattr(
+        host.life.host_control,
+        "managed_service_state",
+        lambda *args: {"ActiveState": "active", "InvocationID": "live"},
+    )
+    check = host.life.parking.can_restore_with
+    host.memory["mem_info_vram_used"] = 3
+    assert check(host.cfg, ["clip"], {"clip": "live"})
+    assert not check(host.cfg, ["clip"], {"clip": "old"})
+    assert not check(host.cfg, ["clip", "face"], {"clip": "live"})
+    host.memory["mem_info_vram_used"] = 6
+    assert not check(host.cfg, ["clip"], {"clip": "live"})
+    monkeypatch.setattr(usage, "current_residency", lambda cfg: {})
+    assert not check(host.cfg, ["clip"], {"clip": "live"})

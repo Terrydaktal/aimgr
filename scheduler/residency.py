@@ -84,6 +84,20 @@ class Residency:
                 row = data.get(name, {})
                 if row.get("revision") != rev:
                     continue
+                # Only learning data survives a reboot. Leases and active requests
+                # always belong to this boot. The revision includes worker identity.
+                peak = row.get("peak_bytes")
+                if type(peak) is int and 0 < peak <= 2**40:
+                    self.s.peaks[name] = peak
+                    build = row.get("peak_build")
+                    shapes = row.get("peak_shapes")
+                    if isinstance(build, str) and build and isinstance(shapes, dict):
+                        self.s.adaptive.builds[name] = build
+                        self.s.adaptive.samples[name] = {
+                            k: v
+                            for k, v in list(shapes.items())[:256]
+                            if len(k) < 48 and type(v) is int and 0 < v <= peak
+                        }
                 phases = row.get("startup")
                 if (
                     isinstance(phases, dict)
@@ -132,6 +146,9 @@ class Residency:
         for name, rev in self.revisions.items():
             row = result[name] = dict(
                 revision=rev,
+                peak_bytes=self.s.peaks.get(name),
+                peak_build=self.s.adaptive.builds.get(name),
+                peak_shapes=dict(self.s.adaptive.samples.get(name, {})),
                 startup=self.s.manager.startup.last.get(name),
                 restore=list(self.cost.chat_restore[name]),
                 gaps=list(self.history[name]),

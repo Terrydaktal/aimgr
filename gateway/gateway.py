@@ -548,7 +548,7 @@ class Manager(Router, Streaming):
     async def unit_state(self, name):
         return (await self.unit_info(name))["ActiveState"]
 
-    async def exclusive_owner(self, target):
+    async def exclusive_owner(self, target, *, keep=()):
         # Check auxiliary GPU leases before disturbing a resident chat.
         # A pinned Python worker can prevent exclusive use even after Qwen stops.
         sharing = (
@@ -569,7 +569,7 @@ class Manager(Router, Streaming):
         ):
             if n == target:
                 continue
-            if sharing and w.get("gpu_policy") == "opportunistic":
+            if (sharing or n in keep) and w.get("gpu_policy") == "opportunistic":
                 continue
             unit = w.get("gpu_unit", w["unit"])
             if await self.unit_state(unit) not in ("inactive", "failed"):
@@ -690,6 +690,8 @@ class Manager(Router, Streaming):
         if req.get("schema", "urn:aimgr:control:v1") != "urn:aimgr:control:v1":
             raise ValueError("Unsupported aimgr control schema")
         action, name = req["action"], req.get("target", "all")
+        if "retain" in req and not automatic:
+            raise ValueError("Only automatic handover can retain peers")
         if "suspend" in req and not automatic:
             raise ValueError("Only automatic handover can suspend a worker")
         if req.get("device") is not None and (

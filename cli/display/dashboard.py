@@ -47,6 +47,8 @@ def display(action, data, raw=False):
             memory = f"{resident / 2**20:,.0f}" if resident else "-"
             device = "-" if r["state"] in ("offline", "failed") else r["device"]
             reason = r.get("reason") or r.get("gpu_policy", "")
+            if r.get("executing_gpu"):
+                reason = "Running · " + reason
             print(
                 f"{n:12} {r['state']:12} {device:7} {memory:>10} {r.get('effective_budget_mib', '-'):>11}  {reason} {r.get('workload') or ''}".rstrip()
             )

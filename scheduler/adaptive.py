@@ -47,4 +47,7 @@ class Adaptive:
         profile = self.profiles.get(name)
         if profile and self.builds.get(name):
             peaks = self.samples.setdefault(name, {})
-            peaks[profile] = max(peaks.get(profile, 0), value)
+            if value > peaks.get(profile, 0):
+                peaks[profile] = value
+                return True
+        return False

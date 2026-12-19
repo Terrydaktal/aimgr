@@ -10,7 +10,7 @@ from pathlib import Path
 from handover import Handover
 from adaptive import Adaptive
 from telemetry.operations import current_job
-from telemetry.usage import Usage, budgets, read_peaks
+from telemetry.usage import Usage, budgets, read_peaks, current_residency
 
 
 from policy import Policy
@@ -44,6 +44,7 @@ class Scheduler(Admission):
             n: asyncio.Lock() for n, w in manager.workers.items() if "idle_seconds" in w
         }
         self.gpu = asyncio.Lock()
+        self.text_gpu = asyncio.Lock()
         self.policy_queue = Policy()
         self.notify = self.policy_queue.notify
         self.placement = Placement()
@@ -76,7 +77,9 @@ class Scheduler(Admission):
         self.path = path
         self.switch.restore(path)
         self.peak_path = path.with_name("aimgr-worker-peaks.json")
-        self.peaks = read_peaks(self.manager.workers, self.peak_path)
+        runtime_peaks = read_peaks(self.manager.workers, self.peak_path)
+        for n, value in runtime_peaks.items():
+            self.peaks[n] = max(self.peaks.get(n, 0), value)
         try:
             for key, row in json.loads(self.peak_path.read_text()).items():
                 if (
@@ -85,9 +88,18 @@ class Scheduler(Admission):
                     and row.get("model") == self.manager.workers[key]["model"]
                 ):
                     self.adaptive.builds[key] = row["build"]
-                    self.adaptive.samples[key] = row.get("shapes", {})
+                    if isinstance(row.get("shapes"), dict):
+                        self.adaptive.samples.setdefault(key, {}).update(
+                            {
+                                k: v
+                                for k, v in list(row["shapes"].items())[:256]
+                                if len(k) < 48 and type(v) is int and 0 < v <= 2**40
+                            }
+                        )
         except (OSError, ValueError, TypeError, AttributeError):
             pass
+        if self.peaks:
+            self._write_peaks()
         if path.exists():
             data = json.loads(path.read_text())
             for name, lease in data.items():
@@ -108,13 +120,15 @@ class Scheduler(Admission):
         changed = False
         for name, value in (vram or {}).items():
             if name in self.adaptive.profiles and self.manager.metrics[name]["active"]:
-                self.adaptive.sample(name, value)
+                if self.adaptive.sample(name, value):
+                    changed = True
             if self.manager.workers[name].get("budget_mib") and value > self.peaks.get(
                 name, 0
             ):
                 self.peaks[name] = value
                 changed = True
         if changed:
+            self.residency.dirty = True
             self.persist_peaks()
 
     def persist_peaks(self):
@@ -193,10 +207,50 @@ class Scheduler(Admission):
         if name not in self.clients:
             return {}
         return {
+            "executing_gpu": name in self.switch.running_gpu,
             "clients": {k: dict(v) for k, v in self.clients[name].items()},
             "waiting_for": self.waiting.get(name),
             "chat_yields": self.yields[name],
         }
+
+    def restore_capacity(self):
+        memory = gpu_stats(self.manager.cfg)
+        # Leave room for driver allocations as well as the fixed safety margin.
+        return memory["total_mib"] - memory["headroom_mib"] - 512 if memory else 0
+
+    def spare_mib(self, name, active):
+        """Project remaining headroom immediately before dispatch to a warm GPU."""
+        cfg = self.manager.cfg
+        memory = gpu_stats(cfg)
+        if not memory:
+            return None
+        resident = current_residency(cfg)
+        limits = budgets(self.manager.workers, self.peaks)
+        peers = active | set(resident) | {name}
+        if self.switch.suspended:
+            peers.discard(self.switch.parked)
+        if peers - limits.keys():
+            return None
+        growth = sum(max(0, limits[n] - resident.get(n, 0) // 2**20) for n in peers)
+        return memory["free_mib"] - memory["headroom_mib"] - growth
+
+    async def dispatch_margin(self, name):
+        m = self.manager
+        if not m.cfg.get("watch_systemd"):
+            return None
+        active = set(self.switch.running_gpu)
+        for peer, w in m.workers.items():
+            if peer == name or peer == self.switch.parked and self.switch.suspended:
+                continue
+            unit = w.get("gpu_unit") or (
+                w.get("unit") if w["device"] == "gpu" else None
+            )
+            if unit and await m.unit_state(unit) not in ("inactive", "failed"):
+                active.add(peer)
+        margin = await asyncio.to_thread(self.spare_mib, name, active)
+        if margin is None or margin < 0:
+            raise Deferred("Waiting for safe GPU memory headroom")
+        return margin
 
     def idle_for(self, name):
         base = self.adaptive.idle(name, self.manager.workers[name]["idle_seconds"])
@@ -361,6 +415,7 @@ class Scheduler(Admission):
             or lease["device"] != "cpu"
             or self.handover_blocks_gpu()
             or self.gpu.locked()
+            or self.text_gpu.locked()
         ):
             return
         if (
@@ -586,6 +641,7 @@ class Scheduler(Admission):
                     self.adaptive.builds[name] = build
                     self.adaptive.samples.pop(name, None)
                     self.peaks.pop(name, None)
+                    self.residency.dirty = True
                     self.persist_peaks()
                 return info["device"]
             if state in ("offline", "failed"):
@@ -604,7 +660,8 @@ class Scheduler(Admission):
                     owner = await m.exclusive_owner(name)
                     if owner:
                         if owner in self.leases:
-                            await self.background(self.release(owner))
+                            if not self.policy_queue.held(owner):
+                                await self.background(self.release(owner))
                         elif m.workers[owner]["kind"] == "chat":
                             if await self.background(self.switch.borrow(owner)):
                                 continue

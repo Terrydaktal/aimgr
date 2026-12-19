@@ -766,3 +766,154 @@ def test_borrowed_gpu_allows_automatic_image_workers_and_restores_chat(manager):
             assert not s.switch.parked
 
     asyncio.run(asyncio.wait_for(scenario(), 4))
+
+
+def test_text_images_and_audio_drain_on_cancellation(manager):
+    async def scenario():
+        s = manager.scheduler
+        started = asyncio.Event()
+
+        async def background():
+            async with (
+                s.admit("whisper", Incoming()),
+                s.admit("clip", Incoming()),
+                s.admit("minilm", Incoming()),
+            ):
+                assert set(s.switch.running_gpu) == {"clip", "whisper", "minilm"}
+                assert s.status("minilm")["executing_gpu"]
+                started.set()
+                await asyncio.Future()
+
+        task = asyncio.create_task(background())
+        await started.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        async with s.switch.interactive("qwen4"):
+            assert not s.switch.running_gpu and not s.buffered
+            assert not s.gpu.locked() and not s.text_gpu.locked()
+
+    asyncio.run(asyncio.wait_for(scenario(), 4))
+
+
+def test_warm_admission_denies_unsafe_growth_and_unknown_memory(manager, monkeypatch):
+    import scheduler
+
+    s = manager.scheduler
+    manager.cfg["watch_systemd"] = True
+    monkeypatch.setattr(
+        scheduler,
+        "current_residency",
+        lambda cfg: {"whisper": 8 << 30, "clip": 1 << 30},
+    )
+    memory = {"free_mib": 6144, "headroom_mib": 3072}
+    monkeypatch.setattr(scheduler, "gpu_stats", lambda cfg: memory)
+
+    async def check():
+        assert await s.dispatch_margin("clip") == 0
+        memory["free_mib"] -= 1
+        with pytest.raises(Deferred, match="headroom"):
+            await s.dispatch_margin("clip")
+        memory.clear()
+        with pytest.raises(Deferred):
+            await s.dispatch_margin("clip")
+
+    asyncio.run(check())
+
+
+def test_restore_plans_only_automatic_peers_and_retries_empty(manager, monkeypatch):
+    s = manager.scheduler
+    h = s.switch
+    h.remember("qwen4")
+    h.suspended = "owner"
+    monkeypatch.setattr(s, "restore_capacity", lambda: 25600 + 2048)
+    for n in ("whisper", "clip", "face"):
+        s.leases[n] = {"device": "gpu", "id": n + "-id"}
+    s.last["clip"] = 123
+    assert h.compatible("qwen4") == {"clip": "clip-id"}
+    assert h.compatible("qwen38") == {}
+    h.retry_empty = True
+    assert h.compatible("qwen4") == {}
+    h.remember(None)
+    assert h.compatible("qwen4") == {}
+
+
+def test_pressure_caps_batches_without_losing_frames(manager, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    s = manager.scheduler
+    monkeypatch.setattr(s, "dispatch_margin", AsyncMock(return_value=400))
+
+    async def scenario():
+        app = web.Application()
+
+        async def echo(req):
+            return web.Response(body=await req.read())
+
+        app.router.add_post("/infer/batch", echo)
+        async with (
+            TestServer(app) as worker,
+            TestServer(manager.app()) as proxy,
+            aiohttp.ClientSession() as client,
+        ):
+            manager.workers["clip"]["port"] = worker.port
+            packet = b"[2,3]\nabcde"
+            async with client.post(
+                proxy.make_url("/v1/images/upload"), data=packet
+            ) as r:
+                lease = (await r.json())["lease"]
+            async with client.post(
+                proxy.make_url("/v1/images/clip/embed/batch"),
+                json={"lease": lease, "size": 8},
+            ) as r:
+                header, raw = (await r.read()).split(b"\n", 1)
+                assert json.loads(header)["size"] == 1 and raw == packet
+
+    asyncio.run(scenario())
+
+
+def test_rejected_peer_restore_retries_only_after_releasing_lease(manager, monkeypatch):
+    async def scenario():
+        s = manager.scheduler
+        h = s.switch
+        h.remember("qwen4")
+        await s.ready("whisper")
+        await s.ready("clip")
+        h.suspended = "same-qwen4"
+        monkeypatch.setattr(s, "restore_capacity", lambda: 30000)
+        manage = manager.manage
+        rejected = []
+
+        async def reject(req, **kw):
+            if "retain" in req:
+                rejected.append(req["retain"])
+                return {"code": 75}
+            return await manage(req, **kw)
+
+        monkeypatch.setattr(manager, "manage", reject)
+        assert not await h.resume("qwen4")
+        assert rejected == [{"clip": "clip-id"}] and h.parked == "qwen4"
+        assert set(manager.running) == {"clip"}
+        assert await h.resume("qwen4")
+        assert set(manager.running) == {"qwen4"} and not h.parked
+
+    asyncio.run(asyncio.wait_for(scenario(), 4))
+
+
+def test_pressure_refusal_releases_all_queue_and_memory_claims(manager, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    async def scenario():
+        s = manager.scheduler
+        monkeypatch.setattr(s, "dispatch_margin", AsyncMock(side_effect=Deferred("pressure")))
+        with pytest.raises(Deferred, match="pressure"):
+            async with s.admit("minilm", Incoming()):
+                pytest.fail("Unsafe request reached inference")
+        assert not s.text_gpu.locked() and not s.buffered and not s.switch.running_gpu
+        assert not manager.metrics["minilm"]["queued"]
+        assert not s.adaptive.profiles
+        monkeypatch.setattr(s, "dispatch_margin", AsyncMock(return_value=3000))
+        async with s.admit("minilm", Incoming()):
+            assert s.status("minilm")["executing_gpu"]
+
+    asyncio.run(asyncio.wait_for(scenario(), 4))

@@ -141,7 +141,49 @@ def suspend(adapter, state):
         raise
 
 
-def restore(cfg):
+def can_restore_with(cfg, active, expected):
+    """Under the host lock, require the exact leased processes and enough growth room."""
+    from telemetry.usage import budget_path, budgets, current_residency, read_peaks
+
+    workers = cfg["workers"]
+    target = cfg["gpu"]["fleet"]
+    if (
+        not expected
+        or set(active) != set(expected)
+        or workers[target].get("gpu_policy") != "shared"
+    ):
+        return False
+    resident = current_residency(cfg)
+    limits = budgets(workers, read_peaks(workers, budget_path()))
+    used = host_control.resource_number(chat.GPU_USED, 2**53 - 1)
+    total = host_control.resource_number(
+        chat.GPU_USED.with_name("mem_info_vram_total"), 2**53 - 1
+    )
+    if not total or used is None or target not in limits:
+        return False
+    required = (cfg["gpu"]["headroom_mib"] + limits[target]) * 2**20
+    known = 0
+    for name in active:
+        w = workers[name]
+        if (
+            w.get("gpu_policy") != "opportunistic"
+            or name not in limits
+            or not resident.get(name)
+        ):
+            return False
+        state = host_control.managed_service_state(w["gpu_unit"], name)
+        if (
+            state["ActiveState"] != "active"
+            or not expected[name]
+            or state.get("InvocationID") != expected[name]
+        ):
+            return False
+        known += resident[name]
+        required += max(0, limits[name] * 2**20 - resident[name])
+    return 0 <= used - known < 2 * 2**30 and total - used >= required
+
+
+def restore(cfg, *, retained=False):
     a = fleet(cfg)
     token = held(a)
     if not token:
@@ -150,7 +192,15 @@ def restore(cfg):
     if row["state"] != "resident":
         if row["state"] != "parked":
             raise RuntimeError("Native worker is changing state")
-        chat.wait_for_gpu(host_control)
+        if not retained:
+            chat.wait_for_gpu(host_control)
+        elif (
+            row.get("vram_bytes_per_card")
+            or row.get("in_flight")
+            or row.get("waiting")
+            or row.get("doing")
+        ):
+            raise RuntimeError("Parked chat is still using the device")
         start = time.monotonic()
         if action(a, "load") != "resident":
             raise RuntimeError("Native restore did not complete")

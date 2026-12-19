@@ -228,3 +228,24 @@ def test_history_with_zero_cache_hits(tmp_path):
     counts.update(prefix_hit_rate_samples=3, prefix_hit_rate_sum=1)
     asyncio.run(op.flush({"engine": {"qwen4": counts}}))
     assert op.summary(["qwen4"])["qwen4"]["engine"]["prefix_hit_rate"] == 0.33
+
+
+def test_learned_peak_survives_reboot_only_for_matching_revision(tmp_path):
+    path = tmp_path / "residency.json"
+    a = gateway.Manager(registry.generate()).scheduler
+    a.residency.bind(path)
+    a.peaks["whisper"] = 9 << 30
+    a.adaptive.builds["whisper"] = "release"
+    a.adaptive.samples["whisper"] = {"audio-16": 9 << 30}
+    a.residency.dirty = True
+    asyncio.run(a.residency.save(force=True))
+    b = gateway.Manager(registry.generate()).scheduler
+    b.residency.bind(path)
+    b.restore(tmp_path / "leases.json")
+    assert b.peaks["whisper"] == 9 << 30
+    assert b.adaptive.samples["whisper"] == {"audio-16": 9 << 30}
+    assert not b.leases and not b.adaptive.profiles
+    c = gateway.Manager(registry.generate()).scheduler
+    c.manager.identities["whisper"] = "new"
+    c.residency.bind(path)
+    assert not c.peaks

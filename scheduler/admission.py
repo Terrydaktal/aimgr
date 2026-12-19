@@ -6,7 +6,7 @@ import time
 from contextlib import AsyncExitStack, asynccontextmanager
 from api_routes import WORKLOADS, canonical
 from policy import profile, seconds
-from adaptive import shape
+from adaptive import shape, bucket
 from telemetry.operations import current_job
 
 
@@ -165,12 +165,22 @@ class Admission:
                             self.adaptive.profiles[name] = shape(opts)
                             self.persist_peaks()
                             stack.callback(self.adaptive.profiles.pop, name, None)
+                        if name == "minilm":
+                            self.adaptive.profiles[name] = (
+                                f"text-{bucket(items, 1, 128)}"
+                            )
+                            stack.callback(self.adaptive.profiles.pop, name, None)
                         if path == "/v1/transcription/batch" and body.startswith(
                             b"ASR1\n"
                         ):
                             try:
                                 head = body.index(b"\n", 5, 8200)
-                                items = len(json.loads(body[5:head])["items"])
+                                audio_meta = json.loads(body[5:head])
+                                items = len(audio_meta["items"])
+                                self.adaptive.profiles[name] = (
+                                    f"audio-{bucket(audio_meta.get('batch_size'), 16, 16)}"
+                                )
+                                stack.callback(self.adaptive.profiles.pop, name, None)
                             except (
                                 IndexError,
                                 TypeError,
@@ -203,7 +213,12 @@ class Admission:
                                 # Independent image/text batches can overlap it once
                                 # both services pass the host VRAM guards.
                                 if m.workers[name].get("gpu_policy") != "shared":
-                                    await slot.enter_async_context(claim(self.gpu))
+                                    lane = (
+                                        self.text_gpu
+                                        if m.workers[name]["kind"] == "text"
+                                        else self.gpu
+                                    )
+                                    await slot.enter_async_context(claim(lane))
                                 while self.switch.busy() or self.switch.lock.locked():
                                     if (
                                         self.waiting.get(name)
@@ -214,12 +229,34 @@ class Admission:
                                     if name in m.draining:
                                         raise Deferred(f"{name} is draining")
                                     await self.policy_queue.wait(0.5)
+                                margin = await self.dispatch_margin(name)
                                 # A queued job may have yielded its worker for chat.
                                 if (
-                                    revision != self.revisions[name]
+                                    self.switch.busy()
+                                    or self.switch.lock.locked()
+                                    or revision != self.revisions[name]
                                     or name in m.transition
                                 ):
                                     continue
+                                # Reduce the inner batch only. No frame is dropped,
+                                # and no audio packet or text is split across callers.
+                                if (
+                                    batch
+                                    and margin is not None
+                                    and margin < 1024
+                                    and job.get("width")
+                                ):
+                                    width = min(
+                                        opts.get("size", 4), 1 if margin < 512 else 2
+                                    )
+                                    opts["size"] = width
+                                    body = (
+                                        json.dumps(opts).encode()
+                                        + b"\n"
+                                        + body.partition(b"\n")[2]
+                                    )
+                                    job["width"] = width
+                                    self.adaptive.profiles[name] = shape(opts)
                                 self.switch.running_gpu[name] = True
                                 stack.push_async_exit(slot.pop_all())
                                 stack.callback(self.switch.running_gpu.pop, name)
@@ -280,7 +317,7 @@ class Admission:
                             job.get("load", 0),
                         )
         finally:
-            if batch:
+            if batch or name in ("minilm", "whisper"):
                 self.persist_peaks()
             self.notify()
             self.buffered -= reserve

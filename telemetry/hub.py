@@ -50,6 +50,8 @@ class Hub:
             "state",
             "worker_state",
             "in_flight",
+            "resident_gpu_bytes",
+            "executing_gpu",
             "waiting",
             "build",
             "engine_version",

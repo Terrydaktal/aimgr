@@ -4,6 +4,7 @@ import asyncio
 import time
 from contextlib import asynccontextmanager
 from residency import available_mib
+from telemetry.usage import budgets
 
 
 class Handover:
@@ -21,6 +22,7 @@ class Handover:
         self.path = None
         self.suspended = None
         self.failed_park = None
+        self.retry_empty = False
         self.pressure_retry = 0
 
     def restore(self, path):
@@ -82,6 +84,7 @@ class Handover:
                 tmp.write_text(name)
                 tmp.replace(self.path)
         self.parked = name
+        self.retry_empty = False
         self.suspended = None
         self.reason = None
         self.retry = 0
@@ -195,6 +198,31 @@ class Handover:
                 return False
             return True
 
+    def compatible(self, name):
+        # Only resume the same parked process, never relax cold-start guards.
+        if not self.suspended or name != self.m.fleet or self.retry_empty:
+            return {}
+        limits = budgets(self.m.workers, self.s.peaks)
+        if name not in limits:
+            return {}
+        available = self.s.restore_capacity() - limits[name]
+        keep = {}
+        for worker, lease in sorted(
+            self.s.leases.items(),
+            key=lambda item: self.s.last.get(item[0], 0),
+            reverse=True,
+        ):
+            if (
+                lease["device"] == "gpu"
+                and self.m.workers[worker].get("gpu_policy") == "opportunistic"
+                and worker in limits
+                and limits[worker] <= available
+                and worker not in self.m.draining
+            ):
+                keep[worker] = lease["id"]
+                available -= limits[worker]
+        return keep
+
     async def resume(self, name):
         """Restore only the chat displaced by this scheduler. Never switch chat models."""
         async with self.lock:
@@ -207,12 +235,17 @@ class Handover:
                 or audio in self.m.transition
             ):
                 return False
+            keep = self.compatible(name)
             for worker, lease in list(self.s.leases.items()):
-                if lease["device"] == "gpu":
+                if lease["device"] == "gpu" and worker not in keep:
                     await self.s.release(worker, recycle=True)
             if self.running_gpu or self.m.transition:
                 return False
-            owner = await self.m.exclusive_owner(name)
+            owner = (
+                await self.m.exclusive_owner(name, keep=keep)
+                if keep
+                else await self.m.exclusive_owner(name)
+            )
             if owner:
                 if self.m.workers[owner]["kind"] == "chat":
                     self.remember(None)
@@ -229,10 +262,18 @@ class Handover:
             started = time.monotonic()
             # if_free prevents a race with a user who has selected a different model.
             result = await self.m.manage(
-                {"target": name, "action": "start", "if_free": True}, automatic=True
+                {
+                    "target": name,
+                    "action": "start",
+                    "if_free": True,
+                    **({"retain": keep} if keep else {}),
+                },
+                automatic=True,
             )
             if result["code"]:
                 self.m.operations.record(name, "manager", "restore_deferred")
+                if keep:
+                    self.retry_empty = True
                 self.reason = "Chat restore deferred"
                 return False
             ok = await self.wait_ready(name)

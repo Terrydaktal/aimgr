@@ -142,11 +142,20 @@ def run(req, cfg):
                         )
                     )
                     return chat.DEFERRED
-                if service(workers[cfg["audio"]])[
-                    "ActiveState"
-                ] not in chat.STOPPED or gpu_workers(workers):
+                if service(workers[cfg["audio"]])["ActiveState"] not in chat.STOPPED:
                     return chat.DEFERRED
-                report = parking.restore(cfg)
+                active = gpu_workers(workers)
+                if active and not parking.can_restore_with(
+                    cfg, active, req.get("retain")
+                ):
+                    return chat.DEFERRED
+                report = (
+                    parking.restore(cfg, retained=True)
+                    if active
+                    else parking.restore(cfg)
+                )
+                if active and not report:
+                    return chat.DEFERRED
                 if report:
                     print(json.dumps(report))
                     return 0
