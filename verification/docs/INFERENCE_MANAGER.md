@@ -56,6 +56,13 @@ The manager runs one background inference per worker and admits one background G
 
 Each worker admits up to eight waiting requests. The gateway reserves up to 128 MiB in total for background inputs, including active requests. Full queues return HTTP 429. The 120-second admission deadline includes upload, queueing, GPU availability and startup. A timeout returns HTTP 503. A waiting chat takes priority when active GPU batches finish.
 
+One image, one text and one audio batch may overlap. Use `aimgr gpu` for
+live per-worker memory, execution and placement. The scheduling endpoint's
+`handover.background_workers` lists all running background GPU workers.
+The older `background_gpu` field only identifies the first one. See
+[hardware verification](../../benchmarks/results/20261219-mixed.md) for
+the mixed workload procedure and the isolated failure tests.
+
 Only automatically started workers expire. The manager records their systemd invocation IDs under `$XDG_RUNTIME_DIR/aimgr-leases.json` and checks them again before stopping a service. Restarting the manager starts a fresh idle period. Explicit `start` pins even an already warm worker until `stop`. An explicit GPU switch can release idle automatic GPU workers early. Direct connections to individual worker ports bypass the queue and request accounting.
 
 Check `ssh ai aimgr overview` for device placement, VRAM, queue depth, fallback reasons and idle time remaining. `metrics` exposes admission wait times, rejected requests, timeouts and buffered bytes. Tune the defaults in `~/Dev/aimgr/configs/models.json` and redeploy. The device checks in `scheduler/resources.py` also run from systemd startup guards. The gateway uses `scheduler/scheduler.py` for background admission and idle cleanup.

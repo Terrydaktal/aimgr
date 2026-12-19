@@ -165,13 +165,37 @@ saving prompts, audio, frames or embeddings.
 Qwen3.8 has exclusive use of the GPU. Qwen4 and Whisper can each share
 the R9700 with image and text workers. Their combined budgets exceed
 the card's capacity, so aimgr switches between chat and transcription.
-One transcription batch and one image or text batch can run concurrently.
-When Pi requests the GPU, both batches finish before the handover.
+One transcription batch, one image batch and one text batch can run
+concurrently. When Pi requests the GPU, admitted batches finish before
+the handover. Qwen4 can resume alongside compatible automatic workers.
+The host rechecks their systemd invocation IDs and driver allocations
+under the device lock. If that check fails, the scheduler retries with
+the automatic workers released. Manual reservations remain protected.
+
+```mermaid
+flowchart TB
+  Pi & Diarise & tgbackman & Iris --> tunnel["Shared SSH tunnel on port 18000"]
+  tunnel --> manager["aimgr gateway on the AI host"]
+  manager --> chat["Chat / Qwen4 or exclusive Qwen3.8"]
+  manager --> audio["Transcription / Whisper"]
+  manager --> image["Images / CLIP, face, PaddleOCR or EasyOCR"]
+  manager --> text["Text / MiniLM"]
+  chat --> gpu["R9700 / memory and ownership checks"]
+  audio --> gpu
+  image --> gpu
+  text --> gpu
+  image --> cpu["CPU fallback"]
+  text --> cpu
+```
+
+See the [mixed workload measurements and reproduction steps](benchmarks/results/20261219-mixed.md).
+
 
 The `gpu.shared_budget_mib` settings in `configs/models.json` reserve
 25 GiB for resident Qwen4 and 10 GiB for Whisper. The Whisper value is
-a starting estimate for batch size 16. The host checks available memory
-again at service startup, keeps 3 GiB free and reserves the unused part
+a floor. The 16-clip speech run peaked at 9.0 GiB and raised its effective
+budget to 10,363 MiB. The host checks memory at startup and before each
+GPU batch, keeps a 3 GiB margin and reserves the unused part
 of each loaded worker's budget. If the driver cannot attribute VRAM to
 a worker, the guard reserves its full budget. Manual GPU workers must be
 released before changing chat engines or parking a resident chat.
@@ -190,7 +214,7 @@ invocation and retain the intent to restart it. A full stop loses warm
 state. Published disk checkpoints survive either path.
 
 Pi calls `POST /v1/chat/resume?model=MODEL_ID` with no body before checking
-readiness. A prompt waits for the active GPU batch to finish and takes
+readiness. A prompt waits for active GPU batches to finish and takes
 priority over queued work. A two-second grace period covers Pi's readiness
 checks before submission. Only the chat temporarily displaced by aimgr is
 automatically restarted. Manually stopped models stay stopped. Health and
@@ -217,8 +241,12 @@ that exceeds the configured minimum. Resident chat uses its measured peak
 or configured floor, whichever is higher. The worker's own allocator
 limit is unchanged. When known, the scheduler chooses a peak by build, batch size,
 input side and precision. A new shape uses the conservative model peak.
-Measured peaks are retained for the same model until
-reboot in `$XDG_RUNTIME_DIR/aimgr-worker-peaks.json`. Use `aimgr status clip`
+The host guard reads `$XDG_RUNTIME_DIR/aimgr-worker-peaks.json`. Matching
+worker revisions recover peak and shape estimates across reboots from
+`~/.local/state/aimgr/residency.json`. At dispatch, the scheduler budgets
+the full measured peak. Below 1 GiB of extra room it caps image batches at
+two frames, and below 512 MiB at one frame. An unsafe projection or missing
+device counters defer the request. Use `aimgr status clip`
 to compare `measured_peak_bytes`, `effective_budget_mib` and live placement.
 
 Iris bulk CLIP requests can hint that face detection is next. The scheduler
@@ -231,9 +259,9 @@ automatic starts for up to five minutes. The next request retries startup.
 ### Queue order and model placement
 
 Chat retains its separate GPU handover guard. Its engine schedules individual
-answers. Each background worker has its own queue. Image and text workers
-also queue for a common GPU slot. Shared transcription uses its own slot. The
-gateway accepts these optional headers.
+answers. Each background worker has its own queue. Image workers share
+one GPU slot. Text and transcription each have an independent slot.
+The gateway accepts these optional headers.
 
 | Header | Effect |
 | --- | --- |
