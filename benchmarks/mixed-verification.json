@@ -1,0 +1,20 @@
+{
+  "owner": "aimgr",
+  "profiles": {
+    "ci": "Isolated manager and simulated services under pytest",
+    "ai": "Opt-in checks on the deployed R9700 with idle Qwen4 and labelled local fixtures"
+  },
+  "requirements": [
+    {"id":"GPU-01", "contract":"Speech, image and text can overlap. A chat waits for all running batches. Cancellation releases all slots.", "ci":"tests/test_scheduler.py::test_text_images_and_audio_drain_on_cancellation", "ai":"benchmarks/bin/qualify_mixed.py"},
+    {"id":"GPU-02", "contract":"A warm batch must leave the reserve intact. Unknown capacity defers dispatch.", "ci":"tests/test_scheduler.py::test_warm_admission_denies_unsafe_growth_and_unknown_memory"},
+    {"id":"GPU-03", "contract":"A smaller image batch preserves every input frame.", "ci":"tests/test_scheduler.py::test_pressure_caps_batches_without_losing_frames"},
+    {"id":"GPU-04", "contract":"Retention requires matching systemd identities and measured spare VRAM.", "ci":"tests/test_python_workers.py::test_native_resume_requires_matching_gpu_leases_and_memory", "ai":"benchmarks/bin/qualify_mixed.py"},
+    {"id":"GPU-05", "contract":"A failed shared restore retries after releasing automatic leases.", "ci":"tests/test_scheduler.py::test_rejected_peer_restore_retries_only_after_releasing_lease"},
+    {"id":"GPU-06", "contract":"Memory history survives reboot only for matching worker revisions.", "ci":"tests/test_residency.py::test_learned_peak_survives_reboot_only_for_matching_revision"},
+    {"id":"GPU-07", "contract":"Reject incomplete speech batches and report actual GPU widths.", "ci":"tests/test_mixed_benchmark.py::test_speech_uses_the_reported_width_and_validates_identity", "ai":"benchmarks/bin/qualify_mixed.py"},
+    {"id":"GPU-08", "contract":"Reject vector drift, missing faces and leaked frame leases.", "ci":"tests/test_mixed_benchmark.py::test_bad_vectors_and_failed_image_calls_cannot_pass", "ai":"benchmarks/bin/qualify_mixed.py"},
+    {"id":"GPU-09", "contract":"Only recycle the failing automatic invocation, leaving replacements alone.", "ci":"tests/test_scheduler.py::test_unhealthy_worker_only_recycles_own_idle_invocation"},
+    {"id":"GPU-10", "contract":"Measure uncached text on both devices with matching vector dimensions and cosine at least 0.999.", "ai":"benchmarks/bin/qualify_text.py"},
+    {"id":"GPU-11", "contract":"Switch only in a quiet gap. Compare snapshot outputs on private copies, detect corruption and restore Qwen4 when idle.", "ai":"benchmarks/bin/qualify_model_switch.py"}
+  ]
+}

@@ -91,7 +91,30 @@ def summarize(container):
     print(dict(counts), flush=True)
 
 
-def test():
+def check_reader(container, reader, probe):
+    """Run the supplied comparison as a separate process with private scratch."""
+    code = """
+import json,sys,tempfile,runpy
+from pathlib import Path
+candidate, probe=json.load(sys.stdin)
+with tempfile.TemporaryDirectory() as root:
+    target=Path(root)/"candidate.py"
+    target.write_text(candidate)
+    check=Path(root)/"compare.py"
+    check.write_text(probe)
+    sys.argv=[str(check),"/patches/radiance_cache.py",str(target),"/cache/snapshots"]
+    runpy.run_path(str(check),run_name="__main__")
+"""
+    subprocess.run(
+        ["podman", "exec", "-i", container, "/opt/vllm/bin/python", "-c", code],
+        input=json.dumps([reader.read_text(), probe.read_text()]),
+        text=True,
+        timeout=90,
+        check=True,
+    )
+
+
+def test(reader=None):
     config = json.loads((ROOT / "registry.json").read_text())
     for i in range(3):
         q = get("chat/stats")
@@ -107,6 +130,10 @@ def test():
     try:
         start("qwen38")
         summarize(config["contract"]["container"])
+        if reader:
+            if not quiet():
+                raise RuntimeError("New work arrived before reader qualification")
+            check_reader(config["contract"]["container"], *reader)
     finally:
         if get("manager/workers/qwen4")["state"] != "ready":
             if not quiet():
@@ -123,5 +150,7 @@ def test():
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--switch-and-restore", action="store_true", required=True)
-    parser.parse_args()
-    test()
+    parser.add_argument(
+        "--reader", nargs=2, type=Path, metavar=("CANDIDATE", "COMPARISON")
+    )
+    test(parser.parse_args().reader)
