@@ -11,8 +11,8 @@ The desktop connects over SSH and uses the `aimgr` command to control
 the services and monitor GPU use.
 
 For example, suppose you’re chatting with Qwen in Pi when Diarise queues
-a recording for transcription. Whisper needs exclusive GPU access. After
-30 seconds of chat inactivity, aimgr can unload Qwen and start Whisper.
+a recording for transcription. After 30 seconds of chat inactivity,
+aimgr can park Qwen4 and start Whisper. Iris can still embed images on the GPU.
 If you send another prompt, aimgr lets the current audio batch finish
 and brings Qwen back before the next batch.
 Diarise keeps track of which recordings are complete.
@@ -162,7 +162,21 @@ saving prompts, audio, frames or embeddings.
 
 ## GPU sharing and handover
 
-Whisper needs exclusive access. After 30 seconds without a chat request,
+Qwen3.8 has exclusive use of the GPU. Qwen4 and Whisper can each share
+the R9700 with image and text workers. Their combined budgets exceed
+the card's capacity, so aimgr switches between chat and transcription.
+One transcription batch and one image or text batch can run concurrently.
+When Pi requests the GPU, both batches finish before the handover.
+
+The `gpu.shared_budget_mib` settings in `configs/models.json` reserve
+25 GiB for resident Qwen4 and 10 GiB for Whisper. The Whisper value is
+a starting estimate for batch size 16. The host checks available memory
+again at service startup, keeps 3 GiB free and reserves the unused part
+of each loaded worker's budget. If the driver cannot attribute VRAM to
+a worker, the guard reserves its full budget. Manual GPU workers must be
+released before changing chat engines or parking a resident chat.
+
+After 30 seconds without a chat request,
 aimgr can borrow the GPU from an idle Qwen worker. It checks the service
 invocation, the engine queue and the worker's admission controls before
 releasing memory. A busy engine can refuse. Qwen3.8 flushes buffered
@@ -197,9 +211,10 @@ The application owns durable checkpoints and retries unfinished work.
 The manager never replays completed requests or stores their input on disk.
 `chat_yields` counts waits for chat availability per background worker.
 
-The manager uses AMD KFD memory samples to raise a Python worker's admission
-budget to its measured peak plus 12.5% when that exceeds the configured
-minimum. The global 3 GiB reserve still applies. The worker's own allocator
+The manager uses AMD KFD memory samples to raise the admission budget for
+Whisper, image and text workers to their measured peak plus 12.5% when
+that exceeds the configured minimum. Resident chat uses its measured peak
+or configured floor, whichever is higher. The worker's own allocator
 limit is unchanged. When known, the scheduler chooses a peak by build, batch size,
 input side and precision. A new shape uses the conservative model peak.
 Measured peaks are retained for the same model until
@@ -216,8 +231,8 @@ automatic starts for up to five minutes. The next request retries startup.
 ### Queue order and model placement
 
 Chat retains its separate GPU handover guard. Its engine schedules individual
-answers. For other workers, aimgr orders requests first at the worker and
-then at the shared GPU. A running batch finishes before a handover. The
+answers. Each background worker has its own queue. Image and text workers
+also queue for a common GPU slot. Shared transcription uses its own slot. The
 gateway accepts these optional headers.
 
 | Header | Effect |

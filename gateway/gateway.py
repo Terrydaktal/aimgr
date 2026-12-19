@@ -110,7 +110,7 @@ class Manager(Router, Streaming):
         self.cfg = config
         self.workers = config["workers"]
         self.adapters = {n: TYPES[w["adapter"]](n, w) for n, w in self.workers.items()}
-        self.fleet = config["gpu"]["share_with"]
+        self.fleet = config["gpu"]["fleet"]
         self.legacy = config["legacy"]
         self.models = {
             w["model"]: n for n, w in self.workers.items() if w["kind"] == "chat"
@@ -551,10 +551,25 @@ class Manager(Router, Streaming):
     async def exclusive_owner(self, target):
         # Check auxiliary GPU leases before disturbing a resident chat.
         # A pinned Python worker can prevent exclusive use even after Qwen stops.
+        sharing = (
+            target == self.cfg.get("audio")
+            and self.workers[target].get("gpu_policy") == "shared"
+        )
+        # Before parking a resident chat the driver must still confirm an
+        # empty device. Keep the old fencing for that transition.
+        if sharing and not self.scheduler.switch.parked:
+            for worker in self.workers.values():
+                if worker["kind"] == "chat" and await self.unit_state(
+                    worker["unit"]
+                ) not in ("inactive", "failed"):
+                    sharing = False
+                    break
         for n, w in sorted(
             self.workers.items(), key=lambda item: item[1]["kind"] == "chat"
         ):
             if n == target:
+                continue
+            if sharing and w.get("gpu_policy") == "opportunistic":
                 continue
             unit = w.get("gpu_unit", w["unit"])
             if await self.unit_state(unit) not in ("inactive", "failed"):
@@ -782,6 +797,17 @@ class Manager(Router, Streaming):
             return {"code": 0, "report": {"resumed": name}}
         op = req["operation"] if action == "legacy" else action
         starting = promotion or op in ("start", "load", "handoff")
+        if (
+            starting
+            and not automatic
+            and switch.parked
+            and self.workers[name]["adapter"] == "python"
+            and req.get("device") != "cpu"
+        ):
+            # A manually pinned GPU service cannot be reclaimed on Pi resume.
+            if req.get("device") == "gpu":
+                return {"code": 75, "error": "Chat restore pending"}
+            req = dict(req, device="cpu")
         if not starting and not automatic and self.metrics[name]["queued"]:
             return {"code": 75, "error": "Requests queued. Drain the worker first."}
         affected = {name}
@@ -791,6 +817,10 @@ class Manager(Router, Streaming):
             starting
             and not automatic
             and self.workers[name]["device"] == "gpu"
+            and not (
+                name == self.cfg.get("audio")
+                and self.workers[name].get("gpu_policy") == "shared"
+            )
             and not req.get("if_free")
             and not affected.intersection(self.transition)
             and not any(self.metrics[n]["active"] for n in affected)

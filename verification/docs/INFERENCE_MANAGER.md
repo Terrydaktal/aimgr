@@ -39,7 +39,7 @@ ssh ai aimgr start qwen4 --if-free
 - `start` and `load` use the same worker startup operation. `--if-free` defers a conflicting GPU request. An explicit Qwen switch first verifies the destination release and refuses busy or unverified owners. The existing handoff code checks admission, drains snapshots and attempts to restore the previous owner after a failed startup. The native engine and the vLLM scheduler continue to manage priority and per-chat caches.
 - `drain NAME` blocks new gateway posts and reports the number already admitted. Poll `metrics NAME` until active and queued both reach zero. `resume NAME` reopens admission. This gate lasts for the life of the manager. Direct worker connections bypass it. The Qwen adapters also check engine admission before shutdown.
 - `flush qwen38` flushes snapshot tails without stopping the worker. Qwen4 flushes during graceful shutdown. It has no independent flush action here.
-- `stop` and `unload` shut down a worker. Use the manager to stop GPU workers. Whisper needs exclusive access to the card. Explicitly unload the chat worker before transcription and stop any manually started Whisper worker before starting a chat worker again. This avoids silently evicting a chat for a transcription job. External GPU jobs outside these units are subject to the existing VRAM guard.
+- `stop` and `unload` shut down a worker. Whisper can share the GPU with image and text workers. For manual switches, unload the chat worker before loading Whisper and stop a manually started Whisper worker before starting chat. The scheduler can borrow an idle chat's GPU automatically for transcription requests.
 
 ### Automatic scheduling
 
@@ -48,13 +48,13 @@ Send a normal POST to an image, text or transcription route. The gateway buffers
 | Worker | Automatic start | Idle stop |
 | --- | --- | --- |
 | Qwen4 and Qwen3.8 | Pi controls model selection and service startup | Managed by the chat engine |
-| Whisper | When the GPU is available exclusively | 60 seconds |
+| Whisper | When its VRAM budget fits after chat handover | 60 seconds |
 | CLIP, EasyOCR, face and MiniLM | GPU if admitted, otherwise CPU | 120 seconds |
 | PaddleOCR | CPU only (PaddlePaddle CPU build) | 120 seconds |
 
 The manager runs one background inference per worker and admits one background GPU inference at a time. New GPU work waits while chat requests are active through this gateway. A chat arriving during a background inference can start immediately. The manager does not interrupt an inference already running. CPU workers can run in parallel.
 
-Each worker admits up to eight waiting requests. The gateway reserves up to 128 MiB in total for background inputs, including active requests. Full queues return HTTP 429. The 120-second admission deadline includes upload, queueing, GPU availability and startup. A timeout returns HTTP 503. A Whisper request cannot evict Qwen. Release the GPU explicitly or retry when free.
+Each worker admits up to eight waiting requests. The gateway reserves up to 128 MiB in total for background inputs, including active requests. Full queues return HTTP 429. The 120-second admission deadline includes upload, queueing, GPU availability and startup. A timeout returns HTTP 503. A waiting chat takes priority when active GPU batches finish.
 
 Only automatically started workers expire. The manager records their systemd invocation IDs under `$XDG_RUNTIME_DIR/aimgr-leases.json` and checks them again before stopping a service. Restarting the manager starts a fresh idle period. Explicit `start` pins even an already warm worker until `stop`. An explicit GPU switch can release idle automatic GPU workers early. Direct connections to individual worker ports bypass the queue and request accounting.
 
@@ -70,9 +70,9 @@ ssh ai aimgr health ocr
 ssh ai aimgr stop ocr
 ```
 
-- The default `--device auto` prefers the R9700. It can share the card with an idle, resident Qwen4. A busy or changing Qwen4, an active Qwen3.8 or Whisper, or insufficient free VRAM selects CPU at startup. Check `fallback_reason` in the start response.
+- The default `--device auto` prefers the R9700. Workers can join an idle, resident Qwen4 or a running Whisper service. A busy or changing Qwen4, an active Qwen3.8 or insufficient free VRAM selects CPU at startup. Check `fallback_reason` in the start response.
 - Use `ssh ai aimgr start clip --device gpu` to require ROCm. A conflict returns `busy` with exit code 75. Retry when the card is available. Use `--device cpu` to leave the GPU free. Stop an existing worker before changing its device. Explicitly started workers stay on the selected device until stopped.
-- GPU admission reserves 3 GiB of headroom and accounts for other Python workers. The PyTorch memory budgets are 2,048 MiB for CLIP, 2,560 MiB for OCR and 1,024 MiB for faces. Stop manually pinned GPU Python workers before switching chat models or starting Whisper. CPU Python workers can stay running.
+- GPU admission reserves 3 GiB of headroom plus unused worker budgets, including 10 GiB for Whisper before measured adjustments. Stop manually pinned GPU workers before switching chat models. CPU workers can stay running.
 - Once ready, `status` and `health` report the actual device and runtime. GPU workers also report architecture, HIP version, allocated bytes and peak reserved bytes. Image decoding, alignment and result formatting use the CPU. Large OCR pages use overlapping tiles on the GPU, with text and link scores combined before grouping words.
 
 ### Automatic GPU reassignment

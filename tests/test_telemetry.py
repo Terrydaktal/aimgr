@@ -43,7 +43,7 @@ def test_stream_is_loopback_only_and_single_producer(monkeypatch):
         async with TestServer(backend) as worker, aiohttp.ClientSession() as client:
             mgr = gateway.Manager(
                 {
-                    "gpu": {"share_with": "a"},
+                    "gpu": {"fleet": "a"},
                     "legacy": "b",
                     "contract": {"cache_root": "test"},
                     "workers": {

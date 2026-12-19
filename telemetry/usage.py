@@ -14,6 +14,18 @@ def budget_path():
     return runtime / "aimgr-worker-peaks.json"
 
 
+def current_residency(cfg):
+    """Sample the same AMD KFD counters as telemetry at the point of admission."""
+    from .gpu_sampler import HardwareSampler
+
+    try:
+        sampler = HardwareSampler(Path(cfg["gpu"]["sysfs"]).name)
+        clients, _ = sampler.clients(time.monotonic())
+        return resident(cfg["workers"], clients)
+    except (OSError, ValueError, KeyError):
+        return {}
+
+
 def resident(workers, clients, proc=Path("/proc")):
     """Use service cgroups for auxiliary workers and the container process for chat."""
     units = {w.get("gpu_unit", w.get("unit")): n for n, w in workers.items()}
@@ -151,9 +163,13 @@ class Usage:
 
 
 def budgets(workers, peaks):
-    """The configured allocation is a floor. Round peaks plus 12.5% to whole MiB."""
+    """Reserve peak plus 12.5% for variable batches. Resident chat has its own KV reserve."""
     return {
-        n: max(w["budget_mib"], (peaks.get(n, 0) * 9 + 8 * MIB - 1) // (8 * MIB))
+        n: max(
+            w["budget_mib"],
+            (peaks.get(n, 0) * (8 if w.get("kind") == "chat" else 9) + 8 * MIB - 1)
+            // (8 * MIB),
+        )
         for n, w in workers.items()
         if w.get("budget_mib")
     }

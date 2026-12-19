@@ -43,7 +43,7 @@ def test_worker_api(monkeypatch, tmp_path):
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path))
     manager = gateway.Manager({
-        "gpu": {"share_with": "qwen4"}, "legacy": "qwen38",
+        "gpu": {"fleet": "qwen4"}, "legacy": "qwen38",
         "contract": {"data_abi": "a" * 64},
         "profiles": {"qwen4": {}, "qwen38": {}},
         "workers": {

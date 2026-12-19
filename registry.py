@@ -75,9 +75,8 @@ def generate():
         policy.pop("pins").__getitem__,
         profiles=profiles,
     )
-    shared = policy["gpu"]["share_with"]
-    if profiles.get(shared, {}).get("adapter") != backend.FLEET_ADAPTER:
-        raise ValueError("GPU sharing requires a configured fleet adapter")
+    if profiles.get(policy["gpu"]["fleet"], {}).get("adapter") != backend.FLEET_ADAPTER:
+        raise ValueError("Invalid native fleet adapter")
     if not re.fullmatch(r"/[a-zA-Z0-9_/-]+", policy["drive"]):
         raise ValueError("Invalid storage root")
     if "qwen4" in profiles:
@@ -93,7 +92,7 @@ def generate():
         workers[name] = {
             "kind": "chat",
             "adapter": row["adapter"],
-            "gpu_policy": "shared" if name == shared else "exclusive",
+            "gpu_policy": "exclusive",
             "device": "gpu",
             "model": contract["model"] if legacy else row["model"],
             "port": contract["port"] if legacy else row["port"],
@@ -131,7 +130,20 @@ def generate():
                 Path(policy["drive"]) / storage / "models" / weights
             )
         workers[name] = spec
+    for name, limit in policy["gpu"].pop("shared_budget_mib").items():
+        worker = workers.get(name)
+        if (
+            not worker
+            or worker["device"] != "gpu"
+            or worker["adapter"] == backend.LEGACY_ADAPTER
+            or type(limit) is not int
+            or limit <= 0
+        ):
+            raise ValueError(f"Invalid shared GPU budget for {name}")
+        worker.update(gpu_policy="shared", budget_mib=limit)
     for row in workers.values():
+        if row["device"] == "gpu":
+            row.setdefault("gpu_policy", "exclusive")
         if row["adapter"] not in TYPES or not 0 < row["port"] <= 65535:
             raise ValueError("Unsupported worker adapter or port")
     policy["legacy"] = next(

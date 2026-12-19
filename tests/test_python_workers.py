@@ -1,7 +1,6 @@
 """Test device placement and GPU ownership without touching the host services."""
 
 import asyncio
-import http.client
 from types import SimpleNamespace
 
 import pytest
@@ -14,12 +13,14 @@ import registry
 def host(monkeypatch):
     monkeypatch.syspath_prepend(str(registry.ROOT / "src/qwen_r9700_lab"))
     import lifecycle as life
+    import resources
 
     cfg = registry.generate()
     workers = cfg["workers"]
     active = {workers["qwen4"]["unit"]}
     fleet = {"state": "resident", "in_flight": 0, "waiting": 0}
     memory = {"mem_info_vram_total": 32, "mem_info_vram_used": 25}
+    monkeypatch.setattr(resources, "current_residency", lambda cfg: {"qwen4": 25 * 2**30})
 
     def state(unit, model):
         return {"ActiveState": "active" if unit in active else "inactive"}
@@ -94,16 +95,12 @@ def test_auto_falls_back_but_gpu_defers(host, conflict, monkeypatch):
     assert host.life.python_worker(dict(req, device="gpu"), host.cfg) == 75
 
 
-def test_gpu_peer_budget_and_handoff(host, monkeypatch):
+def test_gpu_peer_budget_and_handoff(host):
     host.active.add(host.workers["clip"]["gpu_unit"])
-
-    def loading(*args, **kwargs):
-        raise ConnectionRefusedError
-
-    monkeypatch.setattr(http.client, "HTTPConnection", loading)
+    # No CLIP counters yet, so its full allowance stays reserved.
     assert "7680 MiB" in host.life.worker_conflict(host.cfg, "ocr")
     assert host.life.run({"target": "qwen38", "action": "handoff"}, host.cfg) == 75
-    with pytest.raises(RuntimeError, match="Python worker"):
+    with pytest.raises(RuntimeError, match="qwen4 owns"):
         host.life.run({"target": "whisper", "action": "guard"}, host.cfg)
 
 
@@ -133,3 +130,48 @@ def test_learned_budget_changes_real_placement(host, tmp_path, monkeypatch):
         json.dumps({"clip": {"model": w["model"], "bytes": 4096 * 2**20}})
     )
     assert host.life.python_worker(req, host.cfg)[1]["device"] == "cpu"
+
+
+def test_shared_transcription_budgets_and_systemd_guards(host, monkeypatch):
+    import resources
+    from telemetry.usage import budgets
+
+    workers = host.workers
+    assert {n for n, w in workers.items() if w["gpu_policy"] == "exclusive"} == {"qwen38"}
+    assert budgets(workers, {})["whisper"] == 10240
+    assert budgets(workers, {"whisper": 12 * 2**30})["whisper"] == 13824
+    host.active.clear()
+    host.active.add(workers["clip"]["gpu_unit"])
+    host.memory["mem_info_vram_used"] = 2
+    guard = dict(target="whisper", action="guard")
+    assert resources.start_conflict(workers, "whisper") is None
+    assert host.life.run(guard, host.cfg) == 0
+    host.memory["mem_info_vram_used"] = 18
+    # Unknown CLIP allocation reserves the entire 2 GiB, on top of 10+3.
+    with pytest.raises(RuntimeError, match="15360 MiB"):
+        host.life.run(guard, host.cfg)
+    measured = {"clip": 2 * 2**30}
+    monkeypatch.setattr(resources, "current_residency", lambda cfg: measured)
+    assert host.life.run(guard, host.cfg) == 0
+    host.active.add(workers["qwen38"]["unit"])
+    with pytest.raises(RuntimeError, match="qwen38 owns"):
+        host.life.run(guard, host.cfg)
+
+
+def test_loading_whisper_reserves_only_its_unspent_budget(host, monkeypatch):
+    import resources
+
+    host.active.clear()
+    host.active.add(host.workers["whisper"]["unit"])
+    measured = {}
+    monkeypatch.setattr(resources, "current_residency", lambda cfg: measured)
+    req = dict(target="clip", action="start")
+    host.memory["mem_info_vram_used"] = 18
+    assert "15360 MiB" in host.life.worker_conflict(host.cfg, "clip")
+    assert host.life.python_worker(req, host.cfg)[1]["device"] == "cpu"
+    measured["whisper"] = 4 * 2**30
+    assert host.life.python_worker(req, host.cfg)[1]["device"] == "gpu"
+    assert host.life.run(dict(req, action="guard-worker"), host.cfg) == 0
+    host.memory["mem_info_vram_used"] = 22
+    assert host.life.python_worker(dict(req, device="gpu"), host.cfg) == 75
+    assert host.life.run(dict(target="qwen4", action="start"), host.cfg) == 75

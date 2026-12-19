@@ -30,7 +30,7 @@ async def exercise():
     backend.router.add_post("/qwen-radiance/priority", legacy)
     async with TestServer(backend) as engine, aiohttp.ClientSession() as http:
         manager = Manager({
-            "gpu": {"share_with": "qwen4"},
+            "gpu": {"fleet": "qwen4"},
             "scheduler": {"chat_idle_seconds": 30, "max_pending": 8, "internal": "hidden"},
             "legacy": "qwen38",
             "contract": {"data_abi": abi},

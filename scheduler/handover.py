@@ -13,7 +13,7 @@ class Handover:
         self.lock = asyncio.Lock()
         self.pending = 0
         self.prepared_until = 0.0
-        self.running_gpu = None
+        self.running_gpu = {}
         self.parked = None
         self.last_chat = time.monotonic()
         self.reason = None
@@ -90,7 +90,8 @@ class Handover:
         return {
             "return_worker": self.parked,
             "waiting_chat": self.pending,
-            "background_gpu": self.running_gpu,
+            "background_gpu": next(iter(self.running_gpu), None),
+            "background_workers": list(self.running_gpu),
             "reason": self.reason,
         }
 

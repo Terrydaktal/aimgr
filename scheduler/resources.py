@@ -1,12 +1,12 @@
 """Host-side GPU admission. Called under the device lock and by systemd guards."""
 
-import http.client
 import json
 
 import chat_backend as chat
 import host_control
+import parking
 
-from telemetry.usage import budget_path, budgets, read_peaks
+from telemetry.usage import budget_path, budgets, read_peaks, current_residency
 
 
 def service(worker):
@@ -41,30 +41,41 @@ def worker_conflict(cfg, target):
     worker = workers[target]
     if worker.get("cpu_only"):
         return f"{target} only supports CPU execution"
-    for name, peer in workers.items():
-        if peer.get("gpu_policy") != "exclusive":
+    # A suspended fleet still owns a service. Exclude only the invocation
+    # verified by the parking receipt, never a merely idle or stale process.
+    visible = parking.peers(cfg, target)
+    peers = [n for n in gpu_workers(visible) if n != target]
+    owners = []
+    for name, peer in visible.items():
+        if name == target or peer["device"] != "gpu":
             continue
-        if service(peer)["ActiveState"] not in chat.STOPPED:
+        state = service(peer)["ActiveState"]
+        if state in chat.STOPPED:
+            continue
+        if peer.get("gpu_policy") != "shared" or worker["device"] == "gpu":
             return f"{name} owns the R9700"
-    share = cfg["gpu"]["share_with"]
-    qwen = service(workers[share])
-    peers = [n for n in gpu_workers(workers) if n != target]
-    if qwen["ActiveState"] not in chat.STOPPED:
-        adapter = chat.FleetBackend(share, cfg["profiles"][share], host_control)
-        try:
-            if qwen["ActiveState"] != "active" or not adapter.identity():
-                return "Qwen4 is changing state"
-            fleet = adapter.fleet()
-        except RuntimeError:
-            return "Cannot verify Qwen4 GPU activity"
-        if (
-            fleet.get("state") != "resident"
-            or fleet["in_flight"]
-            or fleet["waiting"]
-            or fleet.get("doing")
-        ):
-            return "Qwen4 is busy or changing state"
-    elif not peers and not chat.gpu_is_free(host_control):
+        if state != "active":
+            return f"{name} is changing state"
+        if peer["kind"] == "chat":
+            adapter = chat.FleetBackend(name, cfg["profiles"][name], host_control)
+            try:
+                if not adapter.identity():
+                    return f"{name} is changing state"
+                fleet = adapter.fleet()
+            except RuntimeError:
+                return f"Cannot verify {name} GPU activity"
+            if (
+                fleet.get("state") != "resident"
+                or fleet["in_flight"]
+                or fleet["waiting"]
+                or fleet.get("doing")
+            ):
+                return f"{name} is busy or changing state"
+        owners.append(name)
+    if len(owners) > 1:
+        return "Conflicting GPU owners"
+    peers.extend(owners)
+    if not peers and not chat.gpu_is_free(host_control):
         return "Unclaimed R9700 memory in use"
 
     # Account for each peer's remaining budget, including workers still loading.
@@ -85,23 +96,13 @@ def worker_conflict(cfg, target):
         pass
     limits = budgets(workers, peaks)
     remaining = cfg["gpu"]["headroom_mib"] + limits[target]
+    # The driver already charges resident bytes. Reserve only unused growth
+    # for each live peer. If attribution fails, reserve its full allowance.
+    resident = current_residency(cfg) if peers else {}
     for name in peers:
-        other = workers[name]
-        reserved = 0
-        try:
-            connection = http.client.HTTPConnection(
-                "127.0.0.1", other["port"], timeout=1
-            )
-            try:
-                connection.request("GET", "/health")
-                info = json.loads(connection.getresponse().read(4096))
-                if info.get("device") == "gpu" and info.get("model") == other["model"]:
-                    reserved = info["allocated_bytes"] // 2**20
-            finally:
-                connection.close()
-        except (OSError, ValueError, KeyError, http.client.HTTPException):
-            pass
-        remaining += max(0, limits[name] - reserved)
+        if name not in limits:
+            return f"Unknown GPU budget for {name}"
+        remaining += max(0, limits[name] - resident.get(name, 0) // 2**20)
     total = host_control.resource_number(
         chat.GPU_USED.with_name("mem_info_vram_total"), 2**53 - 1
     )
@@ -116,7 +117,10 @@ def start_conflict(workers, target):
     if service(workers[target])["ActiveState"] not in chat.STOPPED:
         return None
     active = gpu_workers(workers)
-    if active:
+    if active and not (
+        workers[target]["kind"] == "transcription"
+        and workers[target].get("gpu_policy") == "shared"
+    ):
         return active[0] + "-active"
     for name, worker in workers.items():
         if name == target or worker["device"] != "gpu":

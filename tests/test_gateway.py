@@ -52,7 +52,7 @@ async def exercise():
     async with TestServer(backend) as engine, aiohttp.ClientSession() as client:
         manager = gateway.Manager(
             {
-                "gpu": {"share_with": "qwen4"},
+                "gpu": {"fleet": "qwen4"},
                 "legacy": "qwen38",
                 "workers": {
                     "qwen4": {

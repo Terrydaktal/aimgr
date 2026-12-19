@@ -14,7 +14,8 @@
     "CONTAINER": "qwen38-27b-uncensored-mxfp4-public-snapshot-candidate"
   },
   "gpu": {
-    "share_with": "qwen4",
+    "fleet": "qwen4",
+    "shared_budget_mib": {"qwen4": 25600, "whisper": 10240},
     "headroom_mib": 3072
   },
   "read_ahead": {
@@ -41,7 +42,6 @@
     "whisper": {
       "kind": "transcription",
       "adapter": "whisper",
-      "gpu_policy": "exclusive",
       "idle_seconds": 60,
       "device": "gpu",
       "model": "large-v3",

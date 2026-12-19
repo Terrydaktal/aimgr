@@ -96,6 +96,10 @@ def run(req, cfg):
             raise RuntimeError(reason)
         return 0
     if action == "guard":
+        if target == cfg["audio"] and workers[target]["gpu_policy"] == "shared":
+            if reason := worker_conflict(cfg, target):
+                raise RuntimeError(reason)
+            return 0
         if gpu_workers(workers):
             raise RuntimeError("A Python worker is using the R9700")
         check_peers(parking.peers(cfg, target), target)
@@ -129,7 +133,7 @@ def run(req, cfg):
         print(json.dumps(backend.Controller(contract).execute(req["operation"])))
         return 0
     if target in profiles and action in ("start", "load", "handoff"):
-        if target == cfg["gpu"]["share_with"] and parking.receipt().exists():
+        if target == cfg["gpu"]["fleet"] and parking.receipt().exists():
             with host_control.gpu_model_lock():
                 if reason := start_conflict(workers, target):
                     print(
@@ -173,7 +177,20 @@ def run(req, cfg):
                         raise RuntimeError(
                             f"{owner} owns the R9700. Drain and unload it first."
                         )
-                    check_peers(peers, target)
+                    if worker["gpu_policy"] == "shared":
+                        if reason := worker_conflict(cfg, target):
+                            print(
+                                json.dumps(
+                                    {
+                                        "target": target,
+                                        "state": "busy",
+                                        "reason": reason,
+                                    }
+                                )
+                            )
+                            return chat.DEFERRED
+                    else:
+                        check_peers(peers, target)
                     return auxiliary(worker, action, started=True, device="gpu")
                 verify_stop(worker, req)
                 return auxiliary(worker, action)
@@ -190,7 +207,7 @@ def run(req, cfg):
                         )
                     if (
                         req.get("suspend")
-                        and target == cfg["gpu"]["share_with"]
+                        and target == cfg["gpu"]["fleet"]
                         and parking.suspend(adapters[target], states[target])
                     ):
                         print(
@@ -204,7 +221,7 @@ def run(req, cfg):
                         )
                         return 0
                     adapters[target].stop(runtime, states[target])
-                    if target == cfg["gpu"]["share_with"]:
+                    if target == cfg["gpu"]["fleet"]:
                         parking.receipt().unlink(missing_ok=True)
                 print(json.dumps({"target": target, "stopped": owner == target}))
             elif action == "flush" and target == owner == legacy:

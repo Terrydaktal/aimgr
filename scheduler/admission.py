@@ -199,7 +199,11 @@ class Admission:
                             revision = self.revisions[name]
                             self.waiting[name] = "Waiting for GPU slot"
                             async with AsyncExitStack() as slot:
-                                await slot.enter_async_context(claim(self.gpu))
+                                # Shared transcription has its own serial worker lane.
+                                # Independent image/text batches can overlap it once
+                                # both services pass the host VRAM guards.
+                                if m.workers[name].get("gpu_policy") != "shared":
+                                    await slot.enter_async_context(claim(self.gpu))
                                 while self.switch.busy() or self.switch.lock.locked():
                                     if (
                                         self.waiting.get(name)
@@ -216,11 +220,9 @@ class Admission:
                                     or name in m.transition
                                 ):
                                     continue
-                                self.switch.running_gpu = name
+                                self.switch.running_gpu[name] = True
                                 stack.push_async_exit(slot.pop_all())
-                                stack.callback(
-                                    setattr, self.switch, "running_gpu", None
-                                )
+                                stack.callback(self.switch.running_gpu.pop, name)
                                 break
                 except TimeoutError as exc:
                     stats["timeouts"] += 1

@@ -335,6 +335,22 @@ class Scheduler(Admission):
                 if n != target and lease["device"] == "gpu":
                     await self.release(n)
 
+    def handover_blocks_gpu(self):
+        """Allow managed peers while audio holds a borrowed GPU, never during a switch."""
+        audio = self.manager.cfg.get("audio")
+        return (
+            self.switch.busy()
+            or self.switch.lock.locked()
+            or (
+                bool(self.switch.parked)
+                and not (
+                    self.manager.workers.get(audio, {}).get("gpu_policy") == "shared"
+                    and self.leases.get(audio, {}).get("device") == "gpu"
+                    and audio not in self.manager.transition
+                )
+            )
+        )
+
     async def promote(self, name):
         m = self.manager
         lease = self.leases.get(name)
@@ -343,8 +359,7 @@ class Scheduler(Admission):
             or name in self.prefer_cpu
             or m.workers[name].get("cpu_only")
             or lease["device"] != "cpu"
-            or self.switch.busy()
-            or self.switch.parked
+            or self.handover_blocks_gpu()
             or self.gpu.locked()
         ):
             return
@@ -369,8 +384,7 @@ class Scheduler(Admission):
             self.leases.get(name) is not lease
             or name in m.transition
             or name in m.draining
-            or self.switch.busy()
-            or self.switch.parked
+            or self.handover_blocks_gpu()
             or m.metrics[name]["active"]
             or m.metrics[name]["queued"]
         ):
@@ -447,8 +461,7 @@ class Scheduler(Admission):
             or name in self.leases
             or name in m.draining
             or m.transition
-            or self.switch.busy()
-            or self.switch.parked
+            or self.handover_blocks_gpu()
             or self.adaptive.cooling(name)
             or self.lanes[name].locked()
             or m.metrics[name]["queued"]
@@ -460,8 +473,7 @@ class Scheduler(Admission):
                 if (
                     info["worker_state"] != "offline"
                     or name in m.draining
-                    or self.switch.busy()
-                    or self.switch.parked
+                    or self.handover_blocks_gpu()
                 ):
                     return
                 m.startup.prefetch(name)
@@ -626,8 +638,7 @@ class Scheduler(Admission):
                                 {"device": "cpu"}
                                 if worker["adapter"] == "python"
                                 and (
-                                    self.switch.parked
-                                    or self.switch.busy()
+                                    self.handover_blocks_gpu()
                                     or name in self.prefer_cpu
                                 )
                                 else {}
@@ -642,6 +653,18 @@ class Scheduler(Admission):
                     self.waiting[name] = (result.get("report") or {}).get(
                         "reason", "GPU busy"
                     )
+                    if worker["kind"] == "transcription" and self.waiting[
+                        name
+                    ].startswith("R9700 needs"):
+                        for peer, lease in list(self.leases.items()):
+                            if (
+                                lease["device"] == "gpu"
+                                and m.workers[peer]["adapter"] == "python"
+                                and not self.policy_queue.held(peer)
+                            ):
+                                await self.background(self.release(peer))
+                                if peer not in self.leases:
+                                    break
                     await self.policy_queue.wait(0.5)
                     continue
                 if result["code"]:

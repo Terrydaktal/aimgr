@@ -289,6 +289,7 @@ class Residency:
         for name, lease in s.leases.items():
             if (
                 name == target
+                or s.manager.workers[name]["adapter"] != "python"
                 or lease["device"] != "gpu"
                 or name not in limits
                 or s.policy_queue.held(name)

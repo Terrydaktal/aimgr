@@ -23,7 +23,7 @@ def receipt():
 
 
 def fleet(cfg):
-    name = cfg["gpu"]["share_with"]
+    name = cfg["gpu"]["fleet"]
     return chat.FleetBackend(name, cfg["profiles"][name], host_control)
 
 
@@ -43,7 +43,19 @@ def held(adapter):
 
 def peers(cfg, target):
     workers = cfg["workers"]
-    if target != cfg.get("audio") or not receipt().exists():
+    if not receipt().exists() or workers[target]["kind"] == "chat":
+        return workers
+    # An image/text worker can join a verified audio handover. Do not grant
+    # access in the gap between parking chat and starting transcription.
+    audio = workers[cfg["audio"]]
+    joining = target != cfg["audio"]
+    if joining and (
+        audio.get("gpu_policy") != "shared"
+        or host_control.managed_service_state(audio["unit"], audio["model"])[
+            "ActiveState"
+        ]
+        != "active"
+    ):
         return workers
     a = fleet(cfg)
     token = held(a)
@@ -57,9 +69,26 @@ def peers(cfg, target):
         ):
             # Reassert the same admission fence at the final systemd guard.
             a.set_admission(token, admit=False)
-            if held(a) == token and chat.gpu_is_free(host_control):
+            if held(a) == token and (
+                joining or chat.gpu_is_free(host_control) or gpu_remainder_clear(cfg)
+            ):
                 return {key: w for key, w in workers.items() if key != a.name}
     return workers
+
+
+def gpu_remainder_clear(cfg):
+    """A recycled audio worker may leave admitted image or text workers resident."""
+    from telemetry.usage import current_residency
+
+    used = host_control.resource_number(chat.GPU_USED, 2**53 - 1)
+    if used is None:
+        return False
+    known = sum(
+        value
+        for name, value in current_residency(cfg).items()
+        if cfg["workers"][name].get("gpu_policy") == "opportunistic"
+    )
+    return 0 <= used - known < 2 * 2**30
 
 
 def action(adapter, op):

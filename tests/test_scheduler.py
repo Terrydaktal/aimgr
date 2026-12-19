@@ -724,3 +724,45 @@ def test_speculative_load_respects_foreground_and_manual_selection(manager):
         assert manager.calls[0]["if_free"] and manager.calls[0]["device"] == "gpu"
 
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("first,second", [("clip", "whisper"), ("whisper", "clip")])
+def test_shared_gpu_jobs_overlap_and_chat_waits_for_both(manager, first, second):
+    async def scenario():
+        s = manager.scheduler
+        answered = asyncio.Event()
+
+        async def answer():
+            async with s.switch.interactive("qwen4"):
+                answered.set()
+
+        async with s.admit(first, Incoming()):
+            async with s.admit(second, Incoming()):
+                assert set(s.switch.state()["background_workers"]) == {first, second}
+                waiter = asyncio.create_task(answer())
+                await asyncio.sleep(0.01)
+                assert not answered.is_set()
+            assert s.switch.state()["background_workers"] == [first]
+            await asyncio.sleep(0.07)
+            assert not answered.is_set()
+        await waiter
+        assert answered.is_set() and not s.switch.running_gpu
+
+    asyncio.run(asyncio.wait_for(scenario(), 4))
+
+
+def test_borrowed_gpu_allows_automatic_image_workers_and_restores_chat(manager):
+    async def scenario():
+        s = manager.scheduler
+        s.switch.remember("qwen4")
+        await s.ready("whisper")
+        manual = await manager.manage({"target": "clip", "action": "start", "device": "gpu"})
+        assert manual["code"] == 75 and "clip" not in manager.running
+        async with s.admit("clip", Incoming()):
+            assert manager.calls[-1].get("device") != "cpu"
+            assert set(manager.running) == {"clip", "whisper"}
+        async with s.switch.interactive("qwen4"):
+            assert set(manager.running) == {"qwen4"}
+            assert not s.switch.parked
+
+    asyncio.run(asyncio.wait_for(scenario(), 4))
